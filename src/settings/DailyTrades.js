@@ -44,6 +44,11 @@ const num = (v) => {
 };
 const money = (v) =>
   v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+// sortable key for a trade_date: YYYY-MM-DD as-is; DD-MM-YYYY / DD/MM/YYYY flipped
+const dateKey = (d) => {
+  const m = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(d || '');
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : d || '';
+};
 
 async function listAll(model, filter) {
   let all = [];
@@ -98,7 +103,14 @@ export default function DailyTrades() {
   const [saverPlan, setSaverPlan] = useState(null);
   const [saverRun, setSaverRun] = useState(null);
   const [saverOpen, setSaverOpen] = useState(false);
+  const [saverAuto, setSaverAuto] = useState(false); // saver starts by itself (range days)
   const [pendingRuns, setPendingRuns] = useState([]);
+
+  // multi-day (range) import: one file split by trade_date, run oldest first.
+  // { days: [{ date, fills, status: 'pending'|'done'|'skipped' }], idx, paused }
+  const [range, setRange] = useState(null);
+  const [rangeNext, setRangeNext] = useState(false); // load the next day once data is fresh
+  const [autoSave, setAutoSave] = useState(false); // current day needs no review → save it
 
   // delete-import (rollback) dialog
   const [rollback, setRollback] = useState(null); // { book, loading, impact, plan, proceeding }
@@ -149,6 +161,8 @@ export default function DailyTrades() {
       });
     } catch (e) {
       message.error(`Failed to load: ${e.message}`);
+      // never plan the next range day on stale holdings
+      setRange((r) => (r ? { ...r, paused: true } : r));
     } finally {
       setLoading(false);
     }
@@ -468,60 +482,187 @@ export default function DailyTrades() {
       header: true,
       skipEmptyLines: true,
       complete: ({ data }) => {
-        let date = null;
         const fills = data
-          .map((raw) => {
-            const d = pick(raw, 'trade_date');
-            if (d) date = d;
-            return {
-              symbol: pick(raw, 'symbol'),
-              isin: pick(raw, 'isin'),
-              exchange: pick(raw, 'exchange'),
-              side: pick(raw, 'trade_type').toLowerCase(),
-              quantity: num(pick(raw, 'quantity')),
-              price: num(pick(raw, 'price')),
-              time: pick(raw, 'order_execution_time'),
-            };
-          })
+          .map((raw) => ({
+            date: pick(raw, 'trade_date'),
+            symbol: pick(raw, 'symbol'),
+            isin: pick(raw, 'isin'),
+            exchange: pick(raw, 'exchange'),
+            side: pick(raw, 'trade_type').toLowerCase(),
+            quantity: num(pick(raw, 'quantity')),
+            price: num(pick(raw, 'price')),
+            time: pick(raw, 'order_execution_time'),
+          }))
           .filter((f) => f.symbol && (f.side === 'buy' || f.side === 'sell'));
 
-        const { intraday, deliveryBuys, deliverySells } = classifyTradebook(fills);
-        const rb = deliveryBuys.map(resolve);
-        const rs = deliverySells.map(resolve);
-        const ri = intraday.map(resolve);
-
-        const un = [...rb, ...rs, ...ri]
-          .filter((m) => !m.companyId)
-          .map((m) => `${m.symbol} (${m.exchange})`);
-
-        const okBuys = rb.filter((m) => m.companyId);
-        setTradeDate(date);
-        setBuys(okBuys);
-        setSells(rs.filter((m) => m.companyId));
-        setIntra(ri.filter((m) => m.companyId));
-        setUnmatched([...new Set(un)]);
-
-        // default: a buy of a scrip with open recovery swings is a buy-back —
-        // but only when it's actually buying back CHEAPER than the loss-sell
-        // price (buy price < swing sell price), so the recovery books a profit.
-        // If the buy is at/above every open swing's sell price, don't auto-mark
-        // it (the user can still tick it manually).
-        const flags = {};
-        okBuys.forEach((b, i) => {
-          const swings = openSwingsByCompany[b.companyId] || [];
-          if (swings.some((sw) => b.price < sw.sellPrice)) flags[i] = true;
-        });
-        setBuyBackFlags(flags);
-
-        // start with nothing chosen — the user selects lots via the buttons
-        setAllocs({});
-        setProcError(null);
-        // open the import wizard whenever a file parsed (even if all skipped)
-        setImportOpen(true);
+        // group by trade_date; one date → the normal single-day import
+        const byDate = {};
+        fills.forEach((f) => f.date && (byDate[f.date] = byDate[f.date] || []).push(f));
+        const dates = Object.keys(byDate).sort((a, b) =>
+          dateKey(a).localeCompare(dateKey(b))
+        );
+        if (dates.length <= 1) {
+          loadDay(dates[0] || null, fills, false);
+          return;
+        }
+        const undated = fills.length - dates.reduce((s, d) => s + byDate[d].length, 0);
+        if (undated) message.warning(`${undated} row(s) without a trade_date were ignored.`);
+        startRange(dates.map((d) => ({ date: d, fills: byDate[d] })));
       },
       error: (err) => message.error(`Could not read file: ${err.message}`),
     });
     return false;
+  }
+
+  // ---- range import (multi-day file) ---------------------------------------
+  function startRange(days) {
+    if (pendingRuns.length) {
+      return Modal.warning({
+        title: 'Finish the unfinished import first',
+        content: `Resume or discard the unfinished import (${pendingRuns
+          .map((r) => r.tradeDate)
+          .join(', ')}) before importing a date range.`,
+      });
+    }
+    const imported = new Set(books.map((b) => b.tradeDate));
+    const list = days.map((d) => ({
+      ...d,
+      status: imported.has(d.date) ? 'skipped' : 'pending',
+    }));
+    const skipped = list.filter((d) => d.status === 'skipped');
+    const todo = list.length - skipped.length;
+    if (!todo) {
+      return Modal.info({
+        title: 'Nothing to import',
+        content: `All ${list.length} days in this file are already imported.`,
+      });
+    }
+    Modal.confirm({
+      title: `Import ${todo} trading day(s)?`,
+      width: 520,
+      okText: 'Start, oldest first',
+      content: (
+        <div>
+          <p>
+            {list[0].date} → {list[list.length - 1].date}: {list.length} days with trades. Each
+            day is imported and saved before the next one is planned.
+          </p>
+          <p>
+            Days with nothing to decide are saved automatically. The wizard opens for days with
+            unmatched symbols, a sell with a choice of lots, or a buy that may be a buy-back.
+          </p>
+          {skipped.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`${skipped.length} day(s) already imported will be skipped`}
+              description={skipped.map((d) => d.date).join(', ')}
+            />
+          )}
+        </div>
+      ),
+      onOk: () => {
+        setRange({ days: list, idx: -1, paused: false });
+        setRangeNext(true);
+      },
+    });
+  }
+
+  // after each save (and the reload it triggers), plan the next pending day
+  useEffect(() => {
+    if (!rangeNext || !range || range.paused || loading) return;
+    setRangeNext(false);
+    const next = range.days.findIndex((d) => d.status === 'pending');
+    if (next < 0) {
+      const done = range.days.filter((d) => d.status === 'done').length;
+      message.success(`Range import finished: ${done} day(s) imported.`);
+      setRange(null);
+      return;
+    }
+    setRange((r) => ({ ...r, idx: next }));
+    loadDay(range.days[next].date, range.days[next].fills, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rangeNext, range, loading]);
+
+  // a range day that needs no review: save once its state has rendered
+  useEffect(() => {
+    if (autoSave && tradeDate) {
+      setAutoSave(false);
+      startSave(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSave, tradeDate]);
+
+  function stopRange() {
+    setRange(null);
+    setRangeNext(false);
+    setAutoSave(false);
+    message.info('Range import stopped. Days already saved stay imported.');
+  }
+
+  function continueRange() {
+    setRange((r) => (r ? { ...r, paused: false } : r));
+    setRangeNext(true);
+    load();
+  }
+
+  // Classify one day's fills and set it up for the wizard. In a range, days
+  // with nothing to decide are auto-allocated and saved without the wizard.
+  function loadDay(date, fills, inRange) {
+    const { intraday, deliveryBuys, deliverySells } = classifyTradebook(fills);
+    const rb = deliveryBuys.map(resolve);
+    const rs = deliverySells.map(resolve);
+    const ri = intraday.map(resolve);
+
+    const un = [...rb, ...rs, ...ri]
+      .filter((m) => !m.companyId)
+      .map((m) => `${m.symbol} (${m.exchange})`);
+
+    const okBuys = rb.filter((m) => m.companyId);
+    const okSells = rs.filter((m) => m.companyId);
+    setTradeDate(date);
+    setBuys(okBuys);
+    setSells(okSells);
+    setIntra(ri.filter((m) => m.companyId));
+    setUnmatched([...new Set(un)]);
+
+    // default: a buy of a scrip with open recovery swings is a buy-back —
+    // but only when it's actually buying back CHEAPER than the loss-sell
+    // price (buy price < swing sell price), so the recovery books a profit.
+    // If the buy is at/above every open swing's sell price, don't auto-mark
+    // it (the user can still tick it manually).
+    const flags = {};
+    okBuys.forEach((b, i) => {
+      const swings = openSwingsByCompany[b.companyId] || [];
+      if (swings.some((sw) => b.price < sw.sellPrice)) flags[i] = true;
+    });
+    setBuyBackFlags(flags);
+    setProcError(null);
+
+    // Range days with nothing for the user to decide are saved automatically:
+    // no unmatched symbols, no buy of a scrip with open recovery swings, and
+    // every sell's lots are forced (0–1 lot held, or it sells every held lot,
+    // and it's the only sell of that company today).
+    const sellsPerCompany = {};
+    okSells.forEach((s) => (sellsPerCompany[s.companyId] = (sellsPerCompany[s.companyId] || 0) + 1));
+    const needsReview =
+      un.length > 0 ||
+      okBuys.some((b) => (openSwingsByCompany[b.companyId] || []).length > 0) ||
+      okSells.some((s) => {
+        const lots = specByCompany[s.companyId] || [];
+        const held = lots.reduce((t, l) => t + (l.balanceQty ?? l.quantity), 0);
+        return sellsPerCompany[s.companyId] > 1 || (lots.length > 1 && s.qty < held);
+      });
+
+    if (inRange && !needsReview) {
+      setAllocs(Object.fromEntries(okSells.map((s, i) => [i, fifoFill(s)])));
+      setAutoSave(true);
+    } else {
+      // start with nothing chosen — the user selects lots via the buttons
+      setAllocs({});
+      // open the import wizard whenever a file parsed (even if all skipped)
+      setImportOpen(true);
+    }
   }
 
   function autoFill(i, sell) {
@@ -686,12 +827,19 @@ export default function DailyTrades() {
     };
   }
 
-  function startSave() {
+  function startSave(arg) {
+    const auto = arg === true; // the wizard passes its click event
     if (!allSellsAllocated) {
+      if (auto) {
+        // shouldn't happen for an auto day — fall back to the wizard
+        setImportOpen(true);
+        return;
+      }
       return message.error('A sell is allocated more than its sold quantity — remove the extra lots.');
     }
     setSaverPlan(buildImportPlan());
     setSaverRun(null);
+    setSaverAuto(auto || !!range); // range days save without a click
     setImportOpen(false);
     setSaverOpen(true);
   }
@@ -699,10 +847,20 @@ export default function DailyTrades() {
   function resumeSave(runRec) {
     setSaverPlan(null);
     setSaverRun(runRec);
+    setSaverAuto(false);
     setSaverOpen(true);
   }
 
   function onSaverDone() {
+    // range: mark the saved day done and move on once the reload finishes
+    const savedDate = saverPlan?.tradeDate || saverRun?.tradeDate;
+    if (range && range.idx >= 0 && range.days[range.idx]?.date === savedDate) {
+      setRange((r) => ({
+        ...r,
+        days: r.days.map((d, i) => (i === r.idx ? { ...d, status: 'done' } : d)),
+      }));
+      setRangeNext(true);
+    }
     setSaverOpen(false);
     setSaverPlan(null);
     setSaverRun(null);
@@ -1370,16 +1528,83 @@ export default function DailyTrades() {
       </div>
 
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <Upload accept=".csv,.CSV" showUploadList={false} beforeUpload={handleFile}>
-          <Button type="primary">Import trade book</Button>
+        <Upload
+          accept=".csv,.CSV"
+          showUploadList={false}
+          beforeUpload={handleFile}
+          disabled={!!range}
+        >
+          <Button type="primary" disabled={!!range}>
+            Import trade book
+          </Button>
         </Upload>
-        {hasFile && (
+        {hasFile && !saverOpen && (
           <Button onClick={() => setImportOpen(true)}>Resume import</Button>
         )}
         <Typography.Text type="secondary">
-          Upload a broker tradebook CSV to open the import wizard.
+          Upload a broker tradebook CSV (one day, or a date range) to open the import wizard.
         </Typography.Text>
       </div>
+
+      {range && (() => {
+        const total = range.days.length;
+        const done = range.days.filter((d) => d.status === 'done').length;
+        const skipped = range.days.filter((d) => d.status === 'skipped').length;
+        const cur = range.days[range.idx];
+        const waiting = cur && cur.status === 'pending' && !saverOpen && !importOpen && !autoSave;
+        return (
+          <Alert
+            type={range.paused ? 'warning' : 'info'}
+            showIcon
+            message={`Range import ${range.days[0].date} → ${range.days[total - 1].date}: ${done} done, ${skipped} skipped, ${total - done - skipped} to go`}
+            description={
+              <Space direction="vertical" style={{ width: '100%' }}>
+                <span>
+                  {range.paused
+                    ? 'Paused: reloading holdings failed. Continue retries the reload.'
+                    : cur
+                      ? `Current day: ${cur.date}${waiting ? ' — waiting for you (wizard closed or save not finished)' : ''}`
+                      : 'Starting…'}
+                </span>
+                <Space wrap size={4}>
+                  {range.days.map((d, i) => (
+                    <Tag
+                      key={d.date}
+                      color={
+                        d.status === 'done'
+                          ? 'success'
+                          : d.status === 'skipped'
+                            ? 'default'
+                            : i === range.idx
+                              ? 'processing'
+                              : undefined
+                      }
+                    >
+                      {d.date}
+                      {d.status === 'skipped' ? ' (already imported)' : ''}
+                    </Tag>
+                  ))}
+                </Space>
+                <Space>
+                  {range.paused && (
+                    <Button size="small" type="primary" onClick={continueRange}>
+                      Continue
+                    </Button>
+                  )}
+                  {waiting && hasFile && (
+                    <Button size="small" type="primary" onClick={() => setImportOpen(true)}>
+                      Open wizard
+                    </Button>
+                  )}
+                  <Button size="small" danger onClick={stopRange} disabled={saverOpen}>
+                    Stop range
+                  </Button>
+                </Space>
+              </Space>
+            }
+          />
+        );
+      })()}
 
       <ImportWizard
         open={importOpen}
@@ -1413,12 +1638,18 @@ export default function DailyTrades() {
         progress={progress}
         onProcess={startSave}
         procError={procError}
+        rangeLabel={
+          range && range.idx >= 0
+            ? `day ${range.idx + 1} of ${range.days.length}`
+            : undefined
+        }
       />
 
       <ImportSaver
         open={saverOpen}
         plan={saverPlan}
         resumeRun={saverRun}
+        autoStart={saverAuto}
         onClose={() => setSaverOpen(false)}
         onDone={onSaverDone}
       />

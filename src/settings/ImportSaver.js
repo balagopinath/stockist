@@ -51,12 +51,13 @@ const emptyCreated = () => ({
  *   plan       — a fresh plan to start (see DailyTrades.buildImportPlan)
  *   resumeRun  — an existing ImportRun record to resume
  */
-export default function ImportSaver({ open, onClose, onDone, plan, resumeRun }) {
+export default function ImportSaver({ open, onClose, onDone, plan, resumeRun, autoStart }) {
   const [run, setRun] = useState(null); // the ImportRun record
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
   const [curCid, setCurCid] = useState(null);
   const holdings = useRef(null); // { fifoById, specById, ... working copies }
+  const autoStarted = useRef(false); // autoStart fires once per opening
 
   // progress helpers -------------------------------------------------------
   const progress = run ? asObj(run.progress) : {};
@@ -86,6 +87,9 @@ export default function ImportSaver({ open, onClose, onDone, plan, resumeRun }) 
   useEffect(() => {
     if (!open) return;
     let active = true;
+    // drop the previous opening's run so it can't be shown or auto-started
+    setRun(null);
+    autoStarted.current = false;
     (async () => {
       if (!client.models.ImportRun) {
         message.error(
@@ -123,6 +127,20 @@ export default function ImportSaver({ open, onClose, onDone, plan, resumeRun }) 
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // range imports: start saving as soon as the run is ready (no click needed)
+  useEffect(() => {
+    // only for this opening's run (the first render after opening still holds the old one)
+    const target = resumeRun?.tradeDate || plan?.tradeDate;
+    if (
+      open && autoStart && run && run.tradeDate === target && run.status !== 'DONE' &&
+      !loading && !running && !autoStarted.current
+    ) {
+      autoStarted.current = true;
+      runAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, autoStart, run, loading]);
 
   async function loadHoldings() {
     const active = { soldOut: { ne: true } };

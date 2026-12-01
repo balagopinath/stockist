@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Steps,
@@ -62,10 +62,17 @@ export default function ImportWizard(props) {
     progress,
     onProcess,
     procError,
+    rangeLabel, // e.g. "day 3 of 12" when importing a multi-day file
   } = props;
 
   const [step, setStep] = useState(0);
   const [pickerSell, setPickerSell] = useState(null); // sell index for lot picker
+
+  // a new trade date (next day of a range import) starts from the first step
+  useEffect(() => {
+    setStep(0);
+    setPickerSell(null);
+  }, [tradeDate]);
 
   // steps present for this file (skip empty)
   const stepKeys = useMemo(() => {
@@ -333,7 +340,11 @@ export default function ImportWizard(props) {
   return (
     <>
       <Modal
-        title="Import tradebook"
+        title={
+          rangeLabel
+            ? `Import tradebook — ${tradeDate || ''} (${rangeLabel})`
+            : 'Import tradebook'
+        }
         open={open}
         onCancel={processing ? undefined : close}
         width={860}
