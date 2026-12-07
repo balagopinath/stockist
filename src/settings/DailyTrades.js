@@ -44,6 +44,26 @@ const num = (v) => {
 };
 const money = (v) =>
   v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+// Why a range day can't be saved automatically (empty → it can). Shared by the
+// range preview and the import itself so both always agree.
+//   lotsOf(cid)  → open specific-lot balances for the company, oldest first
+//   hasSwing(cid) → the company has OPEN recovery swings (a buy may be a buy-back)
+function reviewReasons({ unmatched, buys, sells, lotsOf, hasSwing }) {
+  const reasons = [];
+  if (unmatched.length) reasons.push(`Unmatched symbol: ${unmatched.join(', ')}`);
+  const bb = [...new Set(buys.filter((b) => hasSwing(b.companyId)).map((b) => b.symbol))];
+  if (bb.length) reasons.push(`Possible buy-back: ${bb.join(', ')}`);
+  const perCo = {};
+  sells.forEach((s) => (perCo[s.companyId] = (perCo[s.companyId] || 0) + 1));
+  const lc = sells.filter((s) => {
+    const lots = lotsOf(s.companyId);
+    const held = lots.reduce((t, q) => t + q, 0);
+    return perCo[s.companyId] > 1 || (lots.length > 1 && s.qty < held);
+  });
+  if (lc.length) reasons.push(`Choice of lots: ${[...new Set(lc.map((s) => s.symbol))].join(', ')}`);
+  return reasons;
+}
+
 // sortable key for a trade_date: YYYY-MM-DD as-is; DD-MM-YYYY / DD/MM/YYYY flipped
 const dateKey = (d) => {
   const m = /^(\d{2})[-/](\d{2})[-/](\d{4})$/.exec(d || '');
@@ -537,34 +557,229 @@ export default function DailyTrades() {
         content: `All ${list.length} days in this file are already imported.`,
       });
     }
+    const preview = previewRange(list);
+    const pend = preview.filter((d) => !d.skipped);
+    const sum = (k) => pend.reduce((s, d) => s + (d[k] || 0), 0);
+    const pnlStyle = (v) => ({ color: v >= 0 ? '#3f8600' : '#cf1322' });
+    const countVal = (n, v) => (n ? `${n} · ${money(v)}` : '—');
     Modal.confirm({
       title: `Import ${todo} trading day(s)?`,
-      width: 520,
+      width: 980,
       okText: 'Start, oldest first',
       content: (
         <div>
-          <p>
-            {list[0].date} → {list[list.length - 1].date}: {list.length} days with trades. Each
-            day is imported and saved before the next one is planned.
-          </p>
-          <p>
-            Days with nothing to decide are saved automatically. The wizard opens for days with
-            unmatched symbols, a sell with a choice of lots, or a buy that may be a buy-back.
+          <p style={{ marginBottom: 8 }}>
+            {list[0].date} → {list[list.length - 1].date}: {list.length} day(s) with trades. Each
+            day is imported and saved before the next one is planned. Expand a day to see its
+            trades. Nothing is saved until you start.
           </p>
           {skipped.length > 0 && (
             <Alert
               type="warning"
               showIcon
-              message={`${skipped.length} day(s) already imported will be skipped`}
-              description={skipped.map((d) => d.date).join(', ')}
+              style={{ marginBottom: 8 }}
+              message={`${skipped.length} day(s) already imported will be skipped: ${skipped
+                .map((d) => d.date)
+                .join(', ')}`}
             />
           )}
+          <Table
+            rowKey="date"
+            size="small"
+            pagination={false}
+            scroll={{ y: 360 }}
+            dataSource={preview}
+            expandable={{
+              rowExpandable: (d) => !d.skipped,
+              expandedRowRender: (d) => (
+                <Table
+                  rowKey={(_, i) => i}
+                  size="small"
+                  pagination={false}
+                  dataSource={d.trades}
+                  columns={[
+                    {
+                      title: 'Type',
+                      dataIndex: 'type',
+                      width: 110,
+                      render: (t) => (
+                        <Tag color={{ Intraday: 'purple', Buy: 'green', Sell: 'volcano', Unmatched: 'red' }[t]}>
+                          {t}
+                        </Tag>
+                      ),
+                    },
+                    { title: 'Symbol', dataIndex: 'symbol' },
+                    { title: 'Company', dataIndex: 'companyName', render: (v) => v || '—' },
+                    { title: 'Exch', dataIndex: 'exchange', width: 70 },
+                    { title: 'Qty', dataIndex: 'qty', align: 'right', width: 70 },
+                    { title: 'Price', dataIndex: 'priceText', align: 'right' },
+                    {
+                      title: 'P&L',
+                      dataIndex: 'pnl',
+                      align: 'right',
+                      render: (v) => (v == null ? '' : <span style={pnlStyle(v)}>{money(v)}</span>),
+                    },
+                  ]}
+                />
+              ),
+            }}
+            columns={[
+              { title: 'Date', dataIndex: 'date', width: 110 },
+              {
+                title: 'Buys',
+                render: (d) => (d.skipped ? '' : countVal(d.buys.length, d.buyValue)),
+              },
+              {
+                title: 'Sells',
+                render: (d) => (d.skipped ? '' : countVal(d.sells.length, d.sellValue)),
+              },
+              {
+                title: 'Intraday P&L',
+                align: 'right',
+                render: (d) =>
+                  d.skipped || !d.intra.length ? (
+                    ''
+                  ) : (
+                    <span style={pnlStyle(d.intraPnl)}>
+                      {d.intra.length} · {money(d.intraPnl)}
+                    </span>
+                  ),
+              },
+              {
+                title: 'Est. charges',
+                align: 'right',
+                render: (d) => (d.skipped || d.charges == null ? '' : money(d.charges)),
+              },
+              {
+                title: (
+                  <Tooltip title="Predicted from your current holdings, carrying each day forward. Lots you pick on earlier days can change later days.">
+                    Wizard?
+                  </Tooltip>
+                ),
+                width: 130,
+                render: (d) =>
+                  d.skipped ? (
+                    <Tag>Already imported</Tag>
+                  ) : d.reasons.length ? (
+                    <Tooltip title={d.reasons.join(' · ')}>
+                      <Tag color="gold">Review</Tag>
+                    </Tooltip>
+                  ) : (
+                    <Tag color="green">Auto-save</Tag>
+                  ),
+              },
+            ]}
+            summary={() => (
+              <Table.Summary fixed>
+                <Table.Summary.Row>
+                  <Table.Summary.Cell index={0} />
+                  <Table.Summary.Cell index={1}>
+                    <strong>Total ({pend.length} days)</strong>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={2}>
+                    {countVal(pend.reduce((s, d) => s + d.buys.length, 0), sum('buyValue'))}
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={3}>
+                    {countVal(pend.reduce((s, d) => s + d.sells.length, 0), sum('sellValue'))}
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={4} align="right">
+                    <span style={pnlStyle(sum('intraPnl'))}>{money(sum('intraPnl'))}</span>
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={5} align="right">
+                    {selectedBroker ? money(sum('charges')) : '—'}
+                  </Table.Summary.Cell>
+                  <Table.Summary.Cell index={6}>
+                    {pend.filter((d) => d.reasons.length).length} to review
+                  </Table.Summary.Cell>
+                </Table.Summary.Row>
+              </Table.Summary>
+            )}
+          />
+          <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '8px 0 0' }}>
+            Delivery-sell P&L isn't shown here: it depends on the lots chosen for each sell, and a
+            sell below cost becomes a recovery swing instead of a loss. Charges use the{' '}
+            {selectedBroker ? selectedBroker.name : 'selected'} broker’s rates.
+          </Typography.Paragraph>
         </div>
       ),
       onOk: () => {
         setRange({ days: list, idx: -1, paused: false });
         setRangeNext(true);
       },
+    });
+  }
+
+  // Per-day summary for the range confirmation. Holdings are simulated forward
+  // (buys add a lot; sells take from the oldest lots) so later days' "needs
+  // review" prediction reflects earlier days in the file. Writes nothing.
+  function previewRange(list) {
+    const sim = {}; // cid → [{ q, p }] oldest first
+    Object.entries(specByCompany).forEach(([cid, lots]) => {
+      sim[cid] = lots.map((l) => ({ q: l.balanceQty ?? l.quantity, p: l.avgPrice }));
+    });
+    const swing = new Set(Object.keys(openSwingsByCompany));
+    return list.map((d) => {
+      if (d.status === 'skipped') return { date: d.date, skipped: true };
+      const { intraday, deliveryBuys, deliverySells } = classifyTradebook(d.fills);
+      const rb = deliveryBuys.map(resolve);
+      const rs = deliverySells.map(resolve);
+      const ri = intraday.map(resolve);
+      const unRows = [...rb, ...rs, ...ri].filter((m) => !m.companyId);
+      const buys = rb.filter((m) => m.companyId);
+      const sells = rs.filter((m) => m.companyId);
+      const intra = ri.filter((m) => m.companyId);
+      const reasons = reviewReasons({
+        unmatched: [...new Set(unRows.map((m) => `${m.symbol} (${m.exchange})`))],
+        buys,
+        sells,
+        lotsOf: (cid) => (sim[cid] || []).map((l) => l.q),
+        hasSwing: (cid) => swing.has(cid),
+      });
+      const charges = selectedBroker ? computeCharges(selectedBroker, buys, sells, intra).total : null;
+
+      // carry holdings forward (the saver runs buys before sells)
+      buys.forEach((b) => (sim[b.companyId] = sim[b.companyId] || []).push({ q: b.qty, p: b.price }));
+      sells.forEach((s) => {
+        let left = s.qty;
+        const lots = sim[s.companyId] || [];
+        for (const l of lots) {
+          if (left <= 1e-9) break;
+          const take = Math.min(l.q, left);
+          if (take > 0 && RECOVERY_ENABLED && s.price < l.p) swing.add(s.companyId);
+          l.q -= take;
+          left -= take;
+        }
+        if (left > 1e-9 && RECOVERY_ENABLED) swing.add(s.companyId); // naked short
+        sim[s.companyId] = lots.filter((l) => l.q > 1e-9);
+      });
+
+      const priceText = (m) => money(m.price);
+      const trades = [
+        ...intra.map((m) => ({
+          type: 'Intraday', ...m,
+          priceText: `${money(m.avgBuy)} → ${money(m.avgSell)}`,
+          pnl: m.pnl,
+        })),
+        ...buys.map((m) => ({ type: 'Buy', ...m, priceText: priceText(m), pnl: null })),
+        ...sells.map((m) => ({ type: 'Sell', ...m, priceText: priceText(m), pnl: null })),
+        ...unRows.map((m) => ({
+          type: 'Unmatched', ...m,
+          priceText: m.price != null ? priceText(m) : `${money(m.avgBuy)} → ${money(m.avgSell)}`,
+          pnl: m.pnl ?? null,
+        })),
+      ];
+      return {
+        date: d.date,
+        buys,
+        sells,
+        intra,
+        reasons,
+        charges,
+        trades,
+        buyValue: buys.reduce((s, m) => s + m.qty * m.price, 0),
+        sellValue: sells.reduce((s, m) => s + m.qty * m.price, 0),
+        intraPnl: intra.reduce((s, m) => s + m.pnl, 0),
+      };
     });
   }
 
@@ -643,16 +858,14 @@ export default function DailyTrades() {
     // no unmatched symbols, no buy of a scrip with open recovery swings, and
     // every sell's lots are forced (0–1 lot held, or it sells every held lot,
     // and it's the only sell of that company today).
-    const sellsPerCompany = {};
-    okSells.forEach((s) => (sellsPerCompany[s.companyId] = (sellsPerCompany[s.companyId] || 0) + 1));
     const needsReview =
-      un.length > 0 ||
-      okBuys.some((b) => (openSwingsByCompany[b.companyId] || []).length > 0) ||
-      okSells.some((s) => {
-        const lots = specByCompany[s.companyId] || [];
-        const held = lots.reduce((t, l) => t + (l.balanceQty ?? l.quantity), 0);
-        return sellsPerCompany[s.companyId] > 1 || (lots.length > 1 && s.qty < held);
-      });
+      reviewReasons({
+        unmatched: [...new Set(un)],
+        buys: okBuys,
+        sells: okSells,
+        lotsOf: (cid) => (specByCompany[cid] || []).map((l) => l.balanceQty ?? l.quantity),
+        hasSwing: (cid) => (openSwingsByCompany[cid] || []).length > 0,
+      }).length > 0;
 
     if (inRange && !needsReview) {
       setAllocs(Object.fromEntries(okSells.map((s, i) => [i, fifoFill(s)])));
