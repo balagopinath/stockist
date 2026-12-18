@@ -20,9 +20,16 @@ import {
   Tag,
   Progress,
   message,
+  Tooltip,
 } from 'antd';
+import { parseShareholding, SHP_FIELDS, marketCapCr } from './shareholding';
 
 const client = generateClient();
+// Guard: the shareholding model/fields exist only once the schema is deployed.
+const SHP_ENABLED = !!client.models.ShareholdingPattern;
+
+const fmtCr = (v) =>
+  v == null ? '—' : `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
 
 // Build an antd TreeSelect tree from the flat industry list (by parentId).
 function buildIndustryTree(items) {
@@ -83,6 +90,16 @@ export default function Companies() {
   const [scripts, setScripts] = useState([]);
   const [exportLoading, setExportLoading] = useState(false);
 
+  // Latest close per company (CurrentQuote) → calculated market cap
+  const [closeByCompany, setCloseByCompany] = useState({});
+
+  // Shareholding-pattern (JSON) import
+  const [shpOpen, setShpOpen] = useState(false);
+  const [shpRows, setShpRows] = useState([]); // parsed rows + match status
+  const [shpInfo, setShpInfo] = useState(null); // { exchange, qtrId, quarterName, fileName }
+  const [shpImporting, setShpImporting] = useState(false);
+  const [shpProgress, setShpProgress] = useState(0);
+
   // Fetch every record of a model, paging through nextToken (~100/page).
   async function listAll(model) {
     let all = [];
@@ -116,6 +133,140 @@ export default function Companies() {
     } catch (e) {
       // non-fatal: company list still works without industry names
     }
+    // Latest prices — only for the calculated market cap, best-effort.
+    try {
+      if (client.models.CurrentQuote) {
+        const qs = await listAll(client.models.CurrentQuote);
+        const m = {};
+        qs.forEach((q) => (m[q.companyId] = q.close ?? q.ltp ?? null));
+        setCloseByCompany(m);
+      }
+    } catch (e) {
+      // non-fatal: market cap falls back to the manual figure
+    }
+  }
+
+  // Calculated market cap (₹ Cr) = total shares × latest close; falls back to
+  // the manually entered marketCap when either is missing.
+  function mcapOf(c) {
+    const calc = marketCapCr(c.sharesOutstanding, closeByCompany[c.id]);
+    if (calc != null) return { value: calc, calculated: true };
+    return { value: c.marketCap ?? null, calculated: false };
+  }
+
+  // ---- shareholding pattern import ----------------------------------------
+
+  function parseShpFile(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      let parsed;
+      try {
+        parsed = parseShareholding(JSON.parse(reader.result));
+      } catch (e) {
+        message.error(`Could not read file: ${e.message}`);
+        return;
+      }
+      const byIsin = {};
+      companies.forEach((c) => (byIsin[(c.ISIN || '').toUpperCase()] = c));
+      const rows = parsed.rows.map((r) => {
+        if (r.status === 'empty') return { ...r, reason: 'No filing for the quarter' };
+        const co = byIsin[r.ISIN];
+        if (!co) return { ...r, status: 'nomatch', reason: 'Not in company master' };
+        const newer = !co.sharesAsOfQtr || r.qtrId >= co.sharesAsOfQtr;
+        return {
+          ...r,
+          companyId: co.id,
+          companyName: co.name,
+          prevShares: co.sharesOutstanding ?? null,
+          updatesCompany: newer,
+        };
+      });
+      const ok = rows.find((r) => r.status === 'ok');
+      setShpRows(rows);
+      setShpInfo({
+        exchange: parsed.exchange,
+        qtrId: parsed.qtrId,
+        quarterName: ok?.quarterName || '',
+        fileName: file.name,
+      });
+      setShpProgress(0);
+      setShpOpen(true);
+    };
+    reader.onerror = () => message.error('Could not read file.');
+    reader.readAsText(file);
+    return false;
+  }
+
+  const shpCounts = useMemo(() => {
+    const c = { ok: 0, nomatch: 0, empty: 0 };
+    shpRows.forEach((r) => (c[r.status] = (c[r.status] || 0) + 1));
+    return c;
+  }, [shpRows]);
+
+  // Upsert one quarter row per matched company, and copy total shares onto
+  // the Company when the quarter is the newest seen for it.
+  async function runShpImport() {
+    const todo = shpRows.filter((r) => r.status === 'ok');
+    if (todo.length === 0) return message.info('Nothing to import.');
+    setShpImporting(true);
+    setShpProgress(0);
+    let done = 0;
+    const failed = [];
+    const errText = (errors) => errors.map((e) => e.message).join(', ');
+
+    async function saveOne(r) {
+      const rec = { companyId: r.companyId };
+      SHP_FIELDS.forEach((f) => (rec[f] = r[f] ?? null));
+      let { errors } = await client.models.ShareholdingPattern.create(rec);
+      if (errors) {
+        // already imported for this quarter → overwrite
+        ({ errors } = await client.models.ShareholdingPattern.update(rec));
+      }
+      if (errors) throw new Error(errText(errors));
+      if (r.updatesCompany) {
+        const res = await client.models.Company.update({
+          id: r.companyId,
+          sharesOutstanding: r.totalShares,
+          sharesAsOfQtr: r.qtrId,
+          sharesAsOf: r.quarterEnd,
+        });
+        if (res.errors) throw new Error(errText(res.errors));
+      }
+    }
+
+    // a few parallel workers — ~3k companies otherwise takes a long while
+    const queue = [...todo];
+    const worker = async () => {
+      while (queue.length) {
+        const r = queue.shift();
+        try {
+          await saveOne(r);
+        } catch (e) {
+          failed.push(`${r.companyName}: ${e.message}`);
+        }
+        done += 1;
+        setShpProgress(Math.round((done / todo.length) * 100));
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+
+    setShpImporting(false);
+    if (failed.length) {
+      console.error('Shareholding import failures', failed);
+      Modal.warning({
+        title: `Imported ${done - failed.length}, ${failed.length} failed`,
+        content: (
+          <div style={{ whiteSpace: 'pre-line' }}>
+            {failed.slice(0, 10).join('\n') + (failed.length > 10 ? '\n…' : '')}
+          </div>
+        ),
+      });
+    } else {
+      message.success(`Imported shareholding for ${done} companies.`);
+      setShpOpen(false);
+      setShpRows([]);
+    }
+    load();
   }
 
   const industryTree = useMemo(() => buildIndustryTree(industries), [industries]);
@@ -473,6 +624,11 @@ export default function Companies() {
         ISIN: c.ISIN,
         industry: industryNameById[c.industryId] || '',
         marketCap: c.marketCap ?? '',
+        totalShares: c.sharesOutstanding ?? '',
+        marketCapCalculatedCr: (() => {
+          const v = marketCapCr(c.sharesOutstanding, closeByCompany[c.id]);
+          return v == null ? '' : Math.round(v * 100) / 100;
+        })(),
       };
       if (includeScript === 'YES') row[codeCol] = codeByCompany[c.id] || '';
       return row;
@@ -529,11 +685,37 @@ export default function Companies() {
       render: (_, r) => industryNameById[r.industryId] || '—',
     },
     {
-      title: 'Market cap',
-      dataIndex: 'marketCap',
+      title: 'Total shares',
+      dataIndex: 'sharesOutstanding',
       align: 'right',
-      sorter: (a, b) => (a.marketCap ?? 0) - (b.marketCap ?? 0),
-      render: (v) => (v == null ? '—' : v.toLocaleString()),
+      sorter: (a, b) => (a.sharesOutstanding ?? 0) - (b.sharesOutstanding ?? 0),
+      render: (v, r) =>
+        v == null ? (
+          '—'
+        ) : (
+          <Tooltip title={r.sharesAsOf ? `As of quarter ending ${r.sharesAsOf}` : undefined}>
+            {v.toLocaleString('en-IN')}
+          </Tooltip>
+        ),
+    },
+    {
+      title: (
+        <Tooltip title="Total shares × latest close. Grey = manual figure (no shares or price yet).">
+          Market cap
+        </Tooltip>
+      ),
+      key: 'marketCap',
+      align: 'right',
+      sorter: (a, b) => (mcapOf(a).value ?? 0) - (mcapOf(b).value ?? 0),
+      render: (_, r) => {
+        const m = mcapOf(r);
+        if (m.value == null) return '—';
+        return m.calculated ? (
+          fmtCr(m.value)
+        ) : (
+          <Typography.Text type="secondary">{fmtCr(m.value)}</Typography.Text>
+        );
+      },
     },
     {
       title: '',
@@ -605,6 +787,22 @@ export default function Companies() {
         <Upload accept=".csv" showUploadList={false} beforeUpload={parseUpdateFile}>
           <Button>Update CSV</Button>
         </Upload>
+        <Tooltip
+          title={
+            SHP_ENABLED
+              ? 'Exchange shareholding-pattern JSON (one quarter) → total shares per company'
+              : 'Available after the next deploy (new ShareholdingPattern model)'
+          }
+        >
+          <Upload
+            accept=".json"
+            showUploadList={false}
+            beforeUpload={parseShpFile}
+            disabled={!SHP_ENABLED || loading}
+          >
+            <Button disabled={!SHP_ENABLED || loading}>Import shareholding</Button>
+          </Upload>
+        </Tooltip>
         <Button onClick={openExport} disabled={filtered.length === 0}>
           Export CSV
         </Button>
@@ -951,6 +1149,101 @@ export default function Companies() {
           dataSource={rows}
           pagination={{ pageSize: 8, hideOnSinglePage: true }}
           scroll={{ y: 300 }}
+        />
+      </Modal>
+
+      {/* Shareholding-pattern import */}
+      <Modal
+        title={`Import shareholding — ${shpInfo?.quarterName || ''} (${(shpInfo?.exchange || '').toUpperCase()})`}
+        open={shpOpen}
+        onCancel={() => (shpImporting ? null : setShpOpen(false))}
+        width={900}
+        footer={[
+          <Button key="cancel" onClick={() => setShpOpen(false)} disabled={shpImporting}>
+            Cancel
+          </Button>,
+          <Button
+            key="import"
+            type="primary"
+            loading={shpImporting}
+            disabled={shpCounts.ok === 0}
+            onClick={runShpImport}
+          >
+            Import {shpCounts.ok || ''}
+          </Button>,
+        ]}
+      >
+        <Alert
+          style={{ marginBottom: 12 }}
+          type="info"
+          showIcon
+          message={`${shpCounts.ok} to import · ${shpCounts.nomatch} not in company master · ${shpCounts.empty} with no filing`}
+          description={
+            <>
+              {shpInfo?.fileName} — quarter id {shpInfo?.qtrId}. Each matched company
+              gets this quarter's shareholding row (re-importing overwrites it), and
+              its total shares are updated unless a newer quarter is already loaded.
+            </>
+          }
+        />
+        {shpImporting && <Progress percent={shpProgress} style={{ marginBottom: 12 }} />}
+        <Table
+          rowKey="ISIN"
+          size="small"
+          dataSource={shpRows}
+          pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
+          scroll={{ y: 320 }}
+          columns={[
+            {
+              title: 'Company',
+              key: 'name',
+              ellipsis: true,
+              render: (_, r) => r.companyName || r.name || r.ISIN,
+            },
+            { title: 'ISIN', dataIndex: 'ISIN', width: 130 },
+            {
+              title: 'Total shares',
+              dataIndex: 'totalShares',
+              align: 'right',
+              render: (v) => (v == null ? '—' : v.toLocaleString('en-IN')),
+            },
+            {
+              title: 'Was',
+              dataIndex: 'prevShares',
+              align: 'right',
+              render: (v, r) =>
+                r.status !== 'ok' ? '' : v == null ? '—' : v === r.totalShares ? 'same' : v.toLocaleString('en-IN'),
+            },
+            {
+              title: 'Promoter %',
+              dataIndex: 'promoterPct',
+              align: 'right',
+              width: 100,
+              render: (v) => (v == null ? '' : v),
+            },
+            {
+              title: 'Status',
+              key: 'status',
+              width: 190,
+              filters: [
+                { text: 'Will import', value: 'ok' },
+                { text: 'Not in master', value: 'nomatch' },
+                { text: 'No filing', value: 'empty' },
+              ],
+              defaultFilteredValue: ['ok'],
+              onFilter: (v, r) => r.status === v,
+              render: (_, r) => {
+                if (r.status === 'ok')
+                  return r.updatesCompany ? (
+                    <Tag color="green">Will import</Tag>
+                  ) : (
+                    <Tag color="blue">History only (newer loaded)</Tag>
+                  );
+                if (r.status === 'nomatch') return <Tag color="gold">{r.reason}</Tag>;
+                return <Tag>{r.reason}</Tag>;
+              },
+            },
+          ]}
         />
       </Modal>
     </Space>

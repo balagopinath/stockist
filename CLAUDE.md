@@ -28,7 +28,10 @@ DynamoDB, stack `amplify-…-sandbox-…`). DynamoDB tables are named `Model-<ap
 ## Domain model (`amplify/data/resource.ts`)
 - **Masters** (admin write, authenticated read): `Industry` (self-referencing hierarchy + `level`),
   `Company` (name, ISIN, marketCap, industryId), `Exchange`, `Script` (company+exchange+code),
-  `Broker` (charge rates), `DailyQuote`/`CurrentQuote`/`PriceUpload` (prices).
+  `Broker` (charge rates), `DailyQuote`/`CurrentQuote`/`PriceUpload` (prices),
+  `ShareholdingPattern` (quarterly SHP per company, key companyId+quarterEnd; import copies the
+  newest quarter's total shares onto `Company.sharesOutstanding`). Companies grid market cap =
+  `sharesOutstanding × CurrentQuote.close` (₹ Cr), falling back to the manual `Company.marketCap`.
 - **User data** (owner-scoped): `PortfolioItem` (benchmarkQty), `DashboardLayout`,
   `HoldingFIFO`, `HoldingSpecificLot` (+`recovering`), `RecoverySwing`
   (**`specificLotId` optional → null = naked short**), `TradeBook`/`TradeDetail`/`TradeLotAllocation`,

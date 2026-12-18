@@ -47,7 +47,12 @@ const schema = a.schema({
     .model({
       name: a.string().required(),
       ISIN: a.string().required(),
-      marketCap: a.float(),
+      marketCap: a.float(), // manual figure (₹ Cr) — fallback when shares/price are missing
+      // Latest total shares outstanding, copied from the newest imported
+      // ShareholdingPattern quarter. Market cap is shown as shares × close.
+      sharesOutstanding: a.float(),
+      sharesAsOfQtr: a.integer(), // exchange quarter id, e.g. 131 = Sep-26
+      sharesAsOf: a.date(), // quarter end, e.g. 2026-09-30
       industryId: a.id(),
       industry: a.belongsTo('Industry', 'industryId'),
       scripts: a.hasMany('Script', 'companyId'),
@@ -199,6 +204,40 @@ const schema = a.schema({
       tradedValue: a.float(),
     })
     .identifier(['companyId', 'date'])
+    .authorization((allow) => [
+      allow.authenticated().to(['read']),
+      allow.group('admin'),
+    ]),
+
+  // Quarterly shareholding pattern — one row per company per quarter, from
+  // the exchange (BSE) SHP filings. Primary key (companyId, quarterEnd) →
+  // re-importing a quarter overwrites it; history per company for free.
+  ShareholdingPattern: a
+    .model({
+      companyId: a.id().required(),
+      quarterEnd: a.date().required(),
+      qtrId: a.integer(),
+      quarterName: a.string(), // e.g. "Sep-26"
+      ISIN: a.string(),
+      exchange: a.string(), // e.g. "bse"
+      scripCode: a.string(),
+      filedAt: a.datetime(),
+      totalShares: a.float(),
+      dilutedShares: a.float(),
+      promoterShares: a.float(),
+      promoterPct: a.float(),
+      promoterHolders: a.integer(),
+      publicShares: a.float(),
+      publicPct: a.float(),
+      publicHolders: a.integer(),
+      otherShares: a.float(), // (C) non-promoter non-public: DRs + employee trusts
+      otherPct: a.float(),
+      promoterPledgedShares: a.float(),
+      promoterPledgedPct: a.float(),
+      promoterLockedInShares: a.float(),
+      isPSU: a.boolean(),
+    })
+    .identifier(['companyId', 'quarterEnd'])
     .authorization((allow) => [
       allow.authenticated().to(['read']),
       allow.group('admin'),
