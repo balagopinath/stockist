@@ -6,6 +6,7 @@ import GridLayout, { WidthProvider } from 'react-grid-layout';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import StockHistory from '../settings/StockHistory';
+import { marketCapCr } from '../settings/shareholding';
 import {
   Button,
   Card,
@@ -481,40 +482,229 @@ function UnindustriedWidget({ data, reload }) {
   );
 }
 
-// Horizontal-bar allocation list (shared by the per-level allocation widgets).
-function AllocBars({ items }) {
-  const list = items || [];
-  const total = list.reduce((a, x) => a + (x.invested || 0), 0) || 1;
-  const top = [...list].sort((a, b) => b.invested - a.invested).slice(0, 12);
+const LEVEL_NAMES = ['Macro Economic Sector', 'Sector', 'Industry', 'Basic Industry'];
+const crore = (v) =>
+  v == null || !v ? '—' : `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Cr`;
+
+// Allocation by one industry level (0 = Macro … 3 = Basic Industry): a table
+// of categories with an Invested / Not invested / All filter; clicking a
+// category opens its companies, largest market cap first.
+function AllocWidget({ data, level, ctx }) {
+  const storeKey = `stockist.alloc.${level}.show`;
+  const [show, setShow] = useState(() => localStorage.getItem(storeKey) || 'invested');
+  const [open, setOpen] = useState(null); // category row
+  const [heldFilter, setHeldFilter] = useState('all');
+  const changeShow = (v) => {
+    setShow(v);
+    localStorage.setItem(storeKey, v);
+  };
+
+  const list = data.allocationByLevel?.[level] || [];
+  const invested = list.filter((c) => c.held > 0);
+  const notInvested = list.filter((c) => c.held === 0);
+  const rows = show === 'invested' ? invested : show === 'not' ? notInvested : list;
+  const totalInvested = invested.reduce((a, c) => a + c.invested, 0) || 1;
+
+  const catCompanies = useMemo(() => {
+    if (!open) return [];
+    return (data.allocCompanies || [])
+      .filter((c) => c.path[level] === open.key)
+      .filter((c) => (heldFilter === 'held' ? c.qty > 0 : heldFilter === 'not' ? c.qty <= 0 : true))
+      .sort((a, b) => {
+        if (a.mcap == null && b.mcap == null) return a.companyName.localeCompare(b.companyName);
+        if (a.mcap == null) return 1;
+        if (b.mcap == null) return -1;
+        return b.mcap - a.mcap;
+      });
+  }, [open, heldFilter, data.allocCompanies, level]);
+
   return (
-    <Space direction="vertical" style={{ width: '100%' }} size={8}>
-      {top.length === 0 && <Empty description="No holdings" />}
-      {top.map((r) => {
-        const pct = Math.round((r.invested / total) * 100);
-        return (
-          <div key={r.name}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, gap: 8 }}>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {r.name}
-              </span>
-              <span style={{ whiteSpace: 'nowrap' }}>
-                {pct}% · {money(r.invested)}
-              </span>
-            </div>
-            <div style={{ background: '#f0f0f0', borderRadius: 4, height: 8 }}>
-              <div
-                style={{
-                  width: `${pct}%`,
-                  background: r.name === 'Unclassified' ? '#bfbfbf' : '#1677ff',
-                  height: 8,
-                  borderRadius: 4,
-                }}
+    <div>
+      <Segmented
+        size="small"
+        style={{ marginBottom: 8 }}
+        value={show}
+        onChange={changeShow}
+        options={[
+          { label: `Invested (${invested.length})`, value: 'invested' },
+          { label: `Not invested (${notInvested.length})`, value: 'not' },
+          { label: `All (${list.length})`, value: 'all' },
+        ]}
+      />
+      <Table
+        rowKey="key"
+        size="small"
+        dataSource={rows}
+        pagination={{ pageSize: 8, hideOnSinglePage: true, simple: true }}
+        locale={{ emptyText: show === 'not' ? 'Invested in every category.' : 'No holdings' }}
+        onRow={(r) => ({
+          onClick: () => {
+            setHeldFilter('all');
+            setOpen(r);
+          },
+          style: { cursor: 'pointer' },
+        })}
+        columns={[
+          {
+            title: LEVEL_NAMES[level],
+            dataIndex: 'name',
+            ellipsis: true,
+            render: (v, r) => (
+              <span style={{ color: r.key === '__unclassified__' ? '#888' : undefined }}>{v}</span>
+            ),
+          },
+          {
+            title: 'Invested',
+            dataIndex: 'invested',
+            align: 'right',
+            sorter: (a, b) => a.invested - b.invested,
+            render: (v) => (v ? money(v) : '—'),
+          },
+          {
+            title: '%',
+            key: 'pct',
+            align: 'right',
+            width: 90,
+            sorter: (a, b) => a.invested - b.invested,
+            render: (_, r) => {
+              if (!r.invested) return '—';
+              const pct = (r.invested / totalInvested) * 100;
+              return (
+                <div>
+                  <div>{pct.toFixed(1)}%</div>
+                  <div style={{ background: '#f0f0f0', borderRadius: 3, height: 4 }}>
+                    <div
+                      style={{
+                        width: `${Math.min(100, pct)}%`,
+                        background: '#1677ff',
+                        height: 4,
+                        borderRadius: 3,
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            },
+          },
+          {
+            title: 'Held',
+            key: 'held',
+            align: 'right',
+            width: 70,
+            sorter: (a, b) => a.held - b.held,
+            render: (_, r) => `${r.held} / ${r.total}`,
+          },
+          {
+            title: 'Mkt cap',
+            dataIndex: 'mcap',
+            align: 'right',
+            sorter: (a, b) => a.mcap - b.mcap,
+            render: crore,
+          },
+        ]}
+      />
+
+      <Modal
+        open={!!open}
+        onCancel={() => setOpen(null)}
+        footer={null}
+        width={1000}
+        title={open ? `${LEVEL_NAMES[level]}: ${open.name}` : ''}
+      >
+        {open && (
+          <>
+            <div style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+              <Segmented
+                size="small"
+                value={heldFilter}
+                onChange={setHeldFilter}
+                options={[
+                  { label: `All (${open.total})`, value: 'all' },
+                  { label: `Held (${open.held})`, value: 'held' },
+                  { label: `Not held (${open.total - open.held})`, value: 'not' },
+                ]}
               />
+              <span style={{ color: '#888', fontSize: 13 }}>
+                Invested {open.invested ? money(open.invested) : '—'} · Category market cap{' '}
+                {crore(open.mcap)}
+              </span>
             </div>
-          </div>
-        );
-      })}
-    </Space>
+            <Table
+              rowKey="companyId"
+              size="small"
+              dataSource={catCompanies}
+              pagination={{ defaultPageSize: 20, showSizeChanger: true, hideOnSinglePage: true }}
+              scroll={{ y: 'calc(100vh - 360px)' }}
+              columns={[
+                {
+                  title: '#',
+                  key: 'rank',
+                  width: 50,
+                  render: (_, __, i) => i + 1,
+                },
+                {
+                  title: 'Company',
+                  dataIndex: 'companyName',
+                  render: (v, r) => (
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ padding: 0, height: 'auto', textAlign: 'left', whiteSpace: 'normal' }}
+                      onClick={() => ctx?.openCompany?.(r.companyId, r.companyName)}
+                    >
+                      {v}
+                    </Button>
+                  ),
+                },
+                ...(level < 3
+                  ? [
+                      {
+                        title: LEVEL_NAMES[3],
+                        key: 'basic',
+                        ellipsis: true,
+                        render: (_, r) => r.pathNames[3] || '—',
+                      },
+                    ]
+                  : []),
+                {
+                  title: 'Market cap',
+                  dataIndex: 'mcap',
+                  align: 'right',
+                  sorter: (a, b) => (a.mcap ?? -1) - (b.mcap ?? -1),
+                  render: crore,
+                },
+                {
+                  title: 'Price',
+                  dataIndex: 'price',
+                  align: 'right',
+                  render: (v) => (v == null ? '—' : money(v)),
+                },
+                {
+                  title: 'Held qty',
+                  dataIndex: 'qty',
+                  align: 'right',
+                  sorter: (a, b) => a.qty - b.qty,
+                  render: (v) => (v > 0 ? v.toLocaleString('en-IN') : '—'),
+                },
+                {
+                  title: 'Invested',
+                  dataIndex: 'invested',
+                  align: 'right',
+                  sorter: (a, b) => a.invested - b.invested,
+                  render: (v) => (v ? money(v) : '—'),
+                },
+                {
+                  title: 'Mkt value',
+                  dataIndex: 'marketValue',
+                  align: 'right',
+                  render: (v, r) => (r.qty > 0 && v != null ? money(v) : '—'),
+                },
+              ]}
+            />
+          </>
+        )}
+      </Modal>
+    </div>
   );
 }
 
@@ -675,23 +865,23 @@ const WIDGETS = {
   },
   allocMacro: {
     title: 'Macro Economic Sector allocation',
-    size: { w: 4, h: 5 },
-    render: (d) => <AllocBars items={d.allocationByLevel?.[0]} />,
+    size: { w: 6, h: 6 },
+    render: (d, ctx) => <AllocWidget data={d} level={0} ctx={ctx} />,
   },
   allocSector: {
     title: 'Sector allocation',
-    size: { w: 4, h: 5 },
-    render: (d) => <AllocBars items={d.allocationByLevel?.[1]} />,
+    size: { w: 6, h: 6 },
+    render: (d, ctx) => <AllocWidget data={d} level={1} ctx={ctx} />,
   },
   allocIndustry: {
     title: 'Industry allocation',
-    size: { w: 4, h: 5 },
-    render: (d) => <AllocBars items={d.allocationByLevel?.[2]} />,
+    size: { w: 6, h: 6 },
+    render: (d, ctx) => <AllocWidget data={d} level={2} ctx={ctx} />,
   },
   allocBasic: {
     title: 'Basic Industry allocation',
-    size: { w: 4, h: 5 },
-    render: (d) => <AllocBars items={d.allocationByLevel?.[3]} />,
+    size: { w: 6, h: 6 },
+    render: (d, ctx) => <AllocWidget data={d} level={3} ctx={ctx} />,
   },
 };
 
@@ -1008,19 +1198,62 @@ export default function Dashboard() {
         }
         return chain; // chain[d] = node at depth d
       };
+      // Every category at every level (invested or not), plus one row per
+      // master company (for the category dialog). Market cap = total shares ×
+      // latest close (₹ Cr), falling back to the manual Company.marketCap.
+      const UNCLASSIFIED = '__unclassified__';
       const allocMaps = [{}, {}, {}, {}];
-      rows.forEach((r) => {
-        const comp = companyById[r.companyId];
-        const chain = chainOf(comp?.industryId);
-        for (let d = 0; d < 4; d += 1) {
-          const key = chain[d] ? chain[d].name : 'Unclassified';
-          allocMaps[d][key] = (allocMaps[d][key] || 0) + (r.invested || 0);
-        }
+      const ensureCat = (d, node) => {
+        const key = node ? node.id : UNCLASSIFIED;
+        return (allocMaps[d][key] = allocMaps[d][key] || {
+          key,
+          name: node ? node.name : 'Unclassified',
+          invested: 0,
+          marketValue: 0,
+          held: 0,
+          total: 0,
+          mcap: 0,
+        });
+      };
+      industries.forEach((ind) => {
+        const chain = chainOf(ind.id);
+        const d = chain.length - 1;
+        if (d >= 0 && d < 4) ensureCat(d, ind);
       });
+      const rowByCompany = Object.fromEntries(rows.map((r) => [r.companyId, r]));
+      const allocCompanies = companies.map((c) => {
+        const chain = chainOf(c.industryId);
+        const price = priceByCompany[c.id] ?? null;
+        const mcap = marketCapCr(c.sharesOutstanding, price) ?? c.marketCap ?? null;
+        const h = rowByCompany[c.id];
+        const rec = {
+          companyId: c.id,
+          companyName: c.name,
+          path: [0, 1, 2, 3].map((d) => (chain[d] ? chain[d].id : UNCLASSIFIED)),
+          pathNames: [0, 1, 2, 3].map((d) => (chain[d] ? chain[d].name : null)),
+          mcap,
+          price,
+          qty: h?.qty ?? 0,
+          invested: h?.invested ?? 0,
+          marketValue: h?.marketValue ?? null,
+        };
+        for (let d = 0; d < 4; d += 1) {
+          const cat = ensureCat(d, chain[d]);
+          cat.total += 1;
+          cat.mcap += mcap || 0;
+          if (h && h.qty > 0) {
+            cat.held += 1;
+            cat.invested += h.invested || 0;
+            cat.marketValue += h.marketValue || 0;
+          }
+        }
+        return rec;
+      });
+      // drop an empty "Unclassified" bucket
       const allocationByLevel = allocMaps.map((m) =>
-        Object.entries(m)
-          .map(([name, invested]) => ({ name, invested }))
-          .sort((a, b) => b.invested - a.invested)
+        Object.values(m)
+          .filter((c) => c.key !== UNCLASSIFIED || c.total > 0)
+          .sort((a, b) => b.invested - a.invested || b.mcap - a.mcap)
       );
 
       setData({
@@ -1033,6 +1266,7 @@ export default function Dashboard() {
         sellOps,
         buyBackOps,
         allocationByLevel,
+        allocCompanies,
         admin: {
           companies: companies.length,
           exchanges: exchanges.length,
