@@ -163,7 +163,9 @@ export default function Companies() {
 
   // ---- shareholding pattern import ----------------------------------------
 
-  function parseShpFile(file) {
+  // expect = { quarterEnd, quarterName } when importing into a specific
+  // quarter row: a file for a different quarter is refused.
+  function parseShpFile(file, expect) {
     const reader = new FileReader();
     reader.onload = () => {
       let parsed;
@@ -172,6 +174,16 @@ export default function Companies() {
       } catch (e) {
         message.error(`Could not read file: ${e.message}`);
         return;
+      }
+      if (expect) {
+        const other = parsed.rows.find((r) => r.status === 'ok' && r.quarterEnd !== expect.quarterEnd);
+        if (other) {
+          message.error(
+            `This file is for ${other.quarterName || other.quarterEnd}, not ${expect.quarterName || expect.quarterEnd}. ` +
+              'Use “Import quarter (JSON)” at the top for a different quarter.'
+          );
+          return;
+        }
       }
       const byIsin = {};
       companies.forEach((c) => (byIsin[(c.ISIN || '').toUpperCase()] = c));
@@ -296,6 +308,54 @@ export default function Companies() {
     setHistQuarter(null);
     setHistSearch('');
     loadHistory();
+  }
+
+  // CSV of master companies with NO shareholding row for the quarter, with
+  // their BSE (and NSE) codes — to fetch the missing filings.
+  async function exportMissing(q) {
+    try {
+      let ex = exchanges;
+      let sc = scripts;
+      if (ex.length === 0 || sc.length === 0) {
+        [ex, sc] = await Promise.all([
+          client.models.Exchange ? listAll(client.models.Exchange) : [],
+          client.models.Script ? listAll(client.models.Script) : [],
+        ]);
+        setExchanges(ex.sort((a, b) => (a.code || a.name).localeCompare(b.code || b.name)));
+        setScripts(sc);
+      }
+      const isEx = (e, re) => re.test(e.code || '') || re.test(e.name || '');
+      const bseIds = new Set(ex.filter((e) => isEx(e, /^bse$|bombay/i)).map((e) => e.id));
+      const nseIds = new Set(ex.filter((e) => isEx(e, /^nse$|national stock/i)).map((e) => e.id));
+      const bse = {};
+      const nse = {};
+      sc.forEach((s) => {
+        if (bseIds.has(s.exchangeId)) bse[s.companyId] = s.code;
+        if (nseIds.has(s.exchangeId)) nse[s.companyId] = s.code;
+      });
+      const have = new Set(
+        histRows.filter((r) => r.quarterEnd === q.quarterEnd).map((r) => r.companyId)
+      );
+      const data = companies
+        .filter((c) => !have.has(c.id))
+        .map((c) => ({
+          company: c.name,
+          ISIN: c.ISIN,
+          'BSE code': bse[c.id] || '',
+          'NSE code': nse[c.id] || '',
+        }));
+      if (data.length === 0) return message.success('Every company has data for this quarter.');
+      const csv = Papa.unparse(data);
+      const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `shareholding-missing-${q.quarterName || q.quarterEnd}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success(`Exported ${data.length} companies without ${q.quarterName || q.quarterEnd} data.`);
+    } catch (e) {
+      message.error(`Export failed: ${e.message}`);
+    }
   }
 
   const companyById = useMemo(
@@ -1251,7 +1311,7 @@ export default function Companies() {
               <Upload
                 accept=".json"
                 showUploadList={false}
-                beforeUpload={parseShpFile}
+                beforeUpload={(f) => parseShpFile(f)}
                 disabled={loading}
               >
                 <Button type="primary" disabled={loading}>
@@ -1351,7 +1411,18 @@ export default function Companies() {
               { title: 'Quarter end', dataIndex: 'quarterEnd' },
               { title: 'Exchange', dataIndex: 'exchange', render: (v) => (v || '').toUpperCase() },
               { title: 'Companies', dataIndex: 'companies', align: 'right' },
-              { title: 'With promoter pledge', dataIndex: 'pledged', align: 'right' },
+              {
+                title: 'Missing',
+                key: 'missing',
+                align: 'right',
+                render: (_, r) => {
+                  const have = new Set(
+                    histRows.filter((x) => x.quarterEnd === r.quarterEnd).map((x) => x.companyId)
+                  );
+                  return companies.filter((c) => !have.has(c.id)).length;
+                },
+              },
+              { title: 'With pledge', dataIndex: 'pledged', align: 'right' },
               {
                 title: 'Last imported',
                 dataIndex: 'importedAt',
@@ -1359,12 +1430,34 @@ export default function Companies() {
               },
               {
                 title: '',
-                key: 'view',
-                width: 80,
-                render: () => (
-                  <Button type="link" size="small">
-                    View
-                  </Button>
+                key: 'actions',
+                width: 250,
+                render: (_, r) => (
+                  // stop clicks here from also opening the quarter (row click)
+                  <Space size={0} onClick={(e) => e.stopPropagation()}>
+                    <Button type="link" size="small" onClick={() => setHistQuarter(r.quarterEnd)}>
+                      View
+                    </Button>
+                    <Tooltip title="CSV of companies with no data for this quarter (company, ISIN, BSE code)">
+                      <Button type="link" size="small" onClick={() => exportMissing(r)}>
+                        Export missing
+                      </Button>
+                    </Tooltip>
+                    <Tooltip title="Import a JSON for this quarter: existing companies are overwritten, new ones added">
+                      <Upload
+                        accept=".json"
+                        showUploadList={false}
+                        disabled={loading}
+                        beforeUpload={(f) =>
+                          parseShpFile(f, { quarterEnd: r.quarterEnd, quarterName: r.quarterName })
+                        }
+                      >
+                        <Button type="link" size="small" disabled={loading}>
+                          Import
+                        </Button>
+                      </Upload>
+                    </Tooltip>
+                  </Space>
                 ),
               },
             ]}
