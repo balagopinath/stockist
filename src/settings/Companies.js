@@ -100,6 +100,13 @@ export default function Companies() {
   const [shpImporting, setShpImporting] = useState(false);
   const [shpProgress, setShpProgress] = useState(0);
 
+  // Shareholding dialog: every imported quarter, drill into one
+  const [histOpen, setHistOpen] = useState(false);
+  const [histRows, setHistRows] = useState([]); // all ShareholdingPattern rows
+  const [histLoading, setHistLoading] = useState(false);
+  const [histQuarter, setHistQuarter] = useState(null); // quarterEnd being viewed
+  const [histSearch, setHistSearch] = useState('');
+
   // Fetch every record of a model, paging through nextToken (~100/page).
   async function listAll(model) {
     let all = [];
@@ -267,7 +274,78 @@ export default function Companies() {
       setShpRows([]);
     }
     load();
+    loadHistory();
   }
+
+  // ---- shareholding history dialog (every imported quarter) ---------------
+
+  async function loadHistory() {
+    if (!SHP_ENABLED) return;
+    setHistLoading(true);
+    try {
+      setHistRows(await listAll(client.models.ShareholdingPattern));
+    } catch (e) {
+      message.error(`Failed to load shareholding: ${e.message}`);
+    } finally {
+      setHistLoading(false);
+    }
+  }
+
+  function openHistory() {
+    setHistOpen(true);
+    setHistQuarter(null);
+    setHistSearch('');
+    loadHistory();
+  }
+
+  const companyById = useMemo(
+    () => Object.fromEntries(companies.map((c) => [c.id, c])),
+    [companies]
+  );
+
+  // one summary row per imported quarter, newest first
+  const histQuarters = useMemo(() => {
+    const by = {};
+    histRows.forEach((r) => {
+      const q = (by[r.quarterEnd] = by[r.quarterEnd] || {
+        quarterEnd: r.quarterEnd,
+        quarterName: r.quarterName,
+        qtrId: r.qtrId,
+        exchange: r.exchange,
+        companies: 0,
+        pledged: 0,
+        importedAt: null,
+      });
+      q.companies += 1;
+      if (r.promoterPledgedShares) q.pledged += 1;
+      const at = r.updatedAt || r.createdAt;
+      if (at && (!q.importedAt || at > q.importedAt)) q.importedAt = at;
+    });
+    return Object.values(by).sort((a, b) => b.quarterEnd.localeCompare(a.quarterEnd));
+  }, [histRows]);
+
+  // rows of the selected quarter, with the change in total shares vs the
+  // company's previous imported quarter
+  const histQuarterRows = useMemo(() => {
+    if (!histQuarter) return [];
+    const prevByCompany = {};
+    histRows
+      .filter((r) => r.quarterEnd < histQuarter)
+      .forEach((r) => {
+        const p = prevByCompany[r.companyId];
+        if (!p || r.quarterEnd > p.quarterEnd) prevByCompany[r.companyId] = r;
+      });
+    const q = histSearch.trim().toLowerCase();
+    return histRows
+      .filter((r) => r.quarterEnd === histQuarter)
+      .map((r) => ({
+        ...r,
+        companyName: companyById[r.companyId]?.name || r.ISIN,
+        prevShares: prevByCompany[r.companyId]?.totalShares ?? null,
+      }))
+      .filter((r) => !q || r.companyName.toLowerCase().includes(q) || (r.ISIN || '').toLowerCase().includes(q))
+      .sort((a, b) => a.companyName.localeCompare(b.companyName));
+  }, [histRows, histQuarter, histSearch, companyById]);
 
   const industryTree = useMemo(() => buildIndustryTree(industries), [industries]);
   const industryNameById = useMemo(() => {
@@ -787,21 +865,10 @@ export default function Companies() {
         <Upload accept=".csv" showUploadList={false} beforeUpload={parseUpdateFile}>
           <Button>Update CSV</Button>
         </Upload>
-        <Tooltip
-          title={
-            SHP_ENABLED
-              ? 'Exchange shareholding-pattern JSON (one quarter) → total shares per company'
-              : 'Available after the next deploy (new ShareholdingPattern model)'
-          }
-        >
-          <Upload
-            accept=".json"
-            showUploadList={false}
-            beforeUpload={parseShpFile}
-            disabled={!SHP_ENABLED || loading}
-          >
-            <Button disabled={!SHP_ENABLED || loading}>Import shareholding</Button>
-          </Upload>
+        <Tooltip title={SHP_ENABLED ? undefined : 'Available after the next deploy (new ShareholdingPattern model)'}>
+          <Button onClick={openHistory} disabled={!SHP_ENABLED}>
+            Shareholding
+          </Button>
         </Tooltip>
         <Button onClick={openExport} disabled={filtered.length === 0}>
           Export CSV
@@ -1150,6 +1217,159 @@ export default function Companies() {
           pagination={{ pageSize: 8, hideOnSinglePage: true }}
           scroll={{ y: 300 }}
         />
+      </Modal>
+
+      {/* Shareholding: every imported quarter */}
+      <Modal
+        title={
+          histQuarter
+            ? `Shareholding — ${histQuarters.find((q) => q.quarterEnd === histQuarter)?.quarterName || histQuarter}`
+            : 'Shareholding — imported quarters'
+        }
+        open={histOpen}
+        onCancel={() => setHistOpen(false)}
+        width={1000}
+        footer={null}
+      >
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          {histQuarter ? (
+            <>
+              <Button onClick={() => setHistQuarter(null)}>← All quarters</Button>
+              <Input
+                allowClear
+                placeholder="Search company or ISIN"
+                value={histSearch}
+                onChange={(e) => setHistSearch(e.target.value)}
+                style={{ flex: 1 }}
+              />
+            </>
+          ) : (
+            <>
+              <Typography.Text type="secondary" style={{ flex: 1, alignSelf: 'center' }}>
+                {histQuarters.length} quarter(s) imported. Importing a quarter again overwrites it.
+              </Typography.Text>
+              <Upload
+                accept=".json"
+                showUploadList={false}
+                beforeUpload={parseShpFile}
+                disabled={loading}
+              >
+                <Button type="primary" disabled={loading}>
+                  Import quarter (JSON)
+                </Button>
+              </Upload>
+            </>
+          )}
+        </div>
+
+        {histQuarter ? (
+          <Table
+            rowKey="companyId"
+            size="small"
+            loading={histLoading}
+            dataSource={histQuarterRows}
+            pagination={{ defaultPageSize: 50, showSizeChanger: true, showTotal: (t) => `${t} companies` }}
+            scroll={{ y: 'calc(100vh - 380px)' }}
+            columns={[
+              { title: 'Company', dataIndex: 'companyName', ellipsis: true },
+              {
+                title: 'Total shares',
+                dataIndex: 'totalShares',
+                align: 'right',
+                sorter: (a, b) => (a.totalShares ?? 0) - (b.totalShares ?? 0),
+                render: (v) => (v == null ? '—' : v.toLocaleString('en-IN')),
+              },
+              {
+                title: 'Change',
+                key: 'chg',
+                align: 'right',
+                width: 120,
+                sorter: (a, b) =>
+                  (a.prevShares == null ? 0 : a.totalShares - a.prevShares) -
+                  (b.prevShares == null ? 0 : b.totalShares - b.prevShares),
+                render: (_, r) => {
+                  if (r.prevShares == null) return <Typography.Text type="secondary">—</Typography.Text>;
+                  const d = r.totalShares - r.prevShares;
+                  if (!d) return <Typography.Text type="secondary">same</Typography.Text>;
+                  return (
+                    <Typography.Text type={d > 0 ? 'warning' : 'success'}>
+                      {d > 0 ? '+' : ''}
+                      {d.toLocaleString('en-IN')}
+                    </Typography.Text>
+                  );
+                },
+              },
+              {
+                title: 'Promoter %',
+                dataIndex: 'promoterPct',
+                align: 'right',
+                width: 105,
+                sorter: (a, b) => (a.promoterPct ?? 0) - (b.promoterPct ?? 0),
+              },
+              {
+                title: 'Public %',
+                dataIndex: 'publicPct',
+                align: 'right',
+                width: 90,
+                sorter: (a, b) => (a.publicPct ?? 0) - (b.publicPct ?? 0),
+              },
+              {
+                title: 'Pledged %',
+                dataIndex: 'promoterPledgedPct',
+                align: 'right',
+                width: 95,
+                sorter: (a, b) => (a.promoterPledgedPct ?? 0) - (b.promoterPledgedPct ?? 0),
+                render: (v) => (v ? <Typography.Text type="danger">{v}</Typography.Text> : '—'),
+              },
+              {
+                title: 'Public holders',
+                dataIndex: 'publicHolders',
+                align: 'right',
+                width: 115,
+                sorter: (a, b) => (a.publicHolders ?? 0) - (b.publicHolders ?? 0),
+                render: (v) => (v == null ? '—' : v.toLocaleString('en-IN')),
+              },
+              {
+                title: 'Filed',
+                dataIndex: 'filedAt',
+                width: 100,
+                render: (v) => (v ? v.slice(0, 10) : '—'),
+              },
+            ]}
+          />
+        ) : (
+          <Table
+            rowKey="quarterEnd"
+            size="small"
+            loading={histLoading}
+            dataSource={histQuarters}
+            pagination={false}
+            locale={{ emptyText: 'No quarters imported yet — use “Import quarter (JSON)”.' }}
+            onRow={(r) => ({ onClick: () => setHistQuarter(r.quarterEnd), style: { cursor: 'pointer' } })}
+            columns={[
+              { title: 'Quarter', dataIndex: 'quarterName', render: (v, r) => v || r.quarterEnd },
+              { title: 'Quarter end', dataIndex: 'quarterEnd' },
+              { title: 'Exchange', dataIndex: 'exchange', render: (v) => (v || '').toUpperCase() },
+              { title: 'Companies', dataIndex: 'companies', align: 'right' },
+              { title: 'With promoter pledge', dataIndex: 'pledged', align: 'right' },
+              {
+                title: 'Last imported',
+                dataIndex: 'importedAt',
+                render: (v) => (v ? new Date(v).toLocaleString('en-IN') : '—'),
+              },
+              {
+                title: '',
+                key: 'view',
+                width: 80,
+                render: () => (
+                  <Button type="link" size="small">
+                    View
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        )}
       </Modal>
 
       {/* Shareholding-pattern import */}
