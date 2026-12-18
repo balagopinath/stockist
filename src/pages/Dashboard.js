@@ -16,6 +16,7 @@ import {
   Dropdown,
   Empty,
   InputNumber,
+  Segmented,
   Select,
   Tabs,
   Modal,
@@ -119,6 +120,137 @@ function OverBenchmarkWidget({ data, reload }) {
         },
       ]}
     />
+  );
+}
+
+// Buy-back opportunities with a Profitable / All filter (needs local state).
+function BuyBackWidget({ data: d, ctx }) {
+  // 'profitable' = current price below your avg sold price (P/L % > 0).
+  // Remembered across reloads.
+  const [show, setShow] = useState(
+    () => localStorage.getItem('stockist.buyback.show') || 'all'
+  );
+  const changeShow = (v) => {
+    setShow(v);
+    localStorage.setItem('stockist.buyback.show', v);
+  };
+  const allOps = d.buyBackOps || [];
+  const profitableCount = allOps.filter((r) => r.plPct != null && r.plPct > 0).length;
+  const ops =
+    show === 'profitable' ? allOps.filter((r) => r.plPct != null && r.plPct > 0) : allOps;
+  const totalCost = ops.reduce((s, r) => s + (r.cost || 0), 0);
+  const missing = ops.filter((r) => r.cost == null).length;
+  return (
+    <div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          flexWrap: 'wrap',
+          marginBottom: 8,
+          fontSize: 13,
+        }}
+      >
+        <Segmented
+          size="small"
+          value={show}
+          onChange={changeShow}
+          options={[
+            { label: `Profitable (${profitableCount})`, value: 'profitable' },
+            { label: `All (${allOps.length})`, value: 'all' },
+          ]}
+        />
+        <span>
+          <span style={{ color: '#888' }}>Capital to buy back {ops.length}: </span>
+          <strong style={{ color: '#1677ff' }}>{money(totalCost)}</strong>
+          {missing > 0 && (
+            <span style={{ color: '#888' }}>
+              {' '}
+              ({missing} without a live price — not included)
+            </span>
+          )}
+        </span>
+      </div>
+      <Table
+    rowKey="companyId"
+    size="small"
+    dataSource={ops}
+    pagination={{ pageSize: 6, hideOnSinglePage: true }}
+    locale={{
+      emptyText:
+        show === 'profitable' && allOps.length
+          ? 'No profitable buy-backs right now (no price below your avg sold).'
+          : 'Nothing below benchmark.',
+    }}
+    columns={[
+      {
+        title: 'Company',
+        dataIndex: 'companyName',
+        render: (v, r) => (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0, height: 'auto', textAlign: 'left', whiteSpace: 'normal' }}
+            onClick={() => ctx?.openCompany?.(r.companyId, r.companyName)}
+          >
+            {v}
+          </Button>
+        ),
+      },
+      { title: 'Have', dataIndex: 'currentQty', align: 'right' },
+      { title: 'Target', dataIndex: 'benchmark', align: 'right' },
+      {
+        title: 'Buy back',
+        dataIndex: 'shortfall',
+        align: 'right',
+        render: (v) => <span style={{ color: '#cf1322' }}>{v?.toLocaleString('en-IN')}</span>,
+      },
+      {
+        title: 'Avg sold',
+        dataIndex: 'avgSold',
+        align: 'right',
+        render: (v, r) =>
+          v == null ? (
+            '—'
+          ) : (
+            // green when current price is below the avg sold → buy back cheaper
+            <span
+              style={{ color: r.price != null && r.price < v ? '#3f8600' : '#cf1322' }}
+            >
+              {money(v)}
+            </span>
+          ),
+      },
+      {
+        title: 'Price',
+        dataIndex: 'price',
+        align: 'right',
+        render: (v) => (v == null ? '—' : money(v)),
+      },
+      {
+        title: 'P/L %',
+        dataIndex: 'plPct',
+        align: 'right',
+        render: (v) =>
+          v == null ? (
+            '—'
+          ) : (
+            <span style={{ color: v >= 0 ? '#3f8600' : '#cf1322' }}>
+              {v >= 0 ? '+' : ''}
+              {v.toFixed(2)}%
+            </span>
+          ),
+      },
+      {
+        title: 'Cost',
+        dataIndex: 'cost',
+        align: 'right',
+        render: (v) => (v == null ? '—' : money(v)),
+      },
+    ]}
+      />
+    </div>
   );
 }
 
@@ -479,98 +611,7 @@ const WIDGETS = {
   buyback: {
     title: 'Buy-back opportunities (below benchmark)',
     size: { w: 8, h: 5 },
-    render: (d, ctx) => {
-      const ops = d.buyBackOps || [];
-      const totalCost = ops.reduce((s, r) => s + (r.cost || 0), 0);
-      const missing = ops.filter((r) => r.cost == null).length;
-      return (
-        <div>
-          <div style={{ marginBottom: 8, fontSize: 13 }}>
-            <span style={{ color: '#888' }}>Capital to buy back all {ops.length}: </span>
-            <strong style={{ color: '#1677ff' }}>{money(totalCost)}</strong>
-            {missing > 0 && (
-              <span style={{ color: '#888' }}>
-                {' '}
-                ({missing} without a live price — not included)
-              </span>
-            )}
-          </div>
-          <Table
-        rowKey="companyId"
-        size="small"
-        dataSource={ops}
-        pagination={{ pageSize: 6, hideOnSinglePage: true }}
-        locale={{ emptyText: 'Nothing below benchmark.' }}
-        columns={[
-          {
-            title: 'Company',
-            dataIndex: 'companyName',
-            render: (v, r) => (
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: 0, height: 'auto', textAlign: 'left', whiteSpace: 'normal' }}
-                onClick={() => ctx?.openCompany?.(r.companyId, r.companyName)}
-              >
-                {v}
-              </Button>
-            ),
-          },
-          { title: 'Have', dataIndex: 'currentQty', align: 'right' },
-          { title: 'Target', dataIndex: 'benchmark', align: 'right' },
-          {
-            title: 'Buy back',
-            dataIndex: 'shortfall',
-            align: 'right',
-            render: (v) => <span style={{ color: '#cf1322' }}>{v?.toLocaleString('en-IN')}</span>,
-          },
-          {
-            title: 'Avg sold',
-            dataIndex: 'avgSold',
-            align: 'right',
-            render: (v, r) =>
-              v == null ? (
-                '—'
-              ) : (
-                // green when current price is below the avg sold → buy back cheaper
-                <span
-                  style={{ color: r.price != null && r.price < v ? '#3f8600' : '#cf1322' }}
-                >
-                  {money(v)}
-                </span>
-              ),
-          },
-          {
-            title: 'Price',
-            dataIndex: 'price',
-            align: 'right',
-            render: (v) => (v == null ? '—' : money(v)),
-          },
-          {
-            title: 'P/L %',
-            dataIndex: 'plPct',
-            align: 'right',
-            render: (v) =>
-              v == null ? (
-                '—'
-              ) : (
-                <span style={{ color: v >= 0 ? '#3f8600' : '#cf1322' }}>
-                  {v >= 0 ? '+' : ''}
-                  {v.toFixed(2)}%
-                </span>
-              ),
-          },
-          {
-            title: 'Cost',
-            dataIndex: 'cost',
-            align: 'right',
-            render: (v) => (v == null ? '—' : money(v)),
-          },
-        ]}
-          />
-        </div>
-      );
-    },
+    render: (d, ctx) => <BuyBackWidget data={d} ctx={ctx} />,
   },
   // admin-only widget: portfolio companies missing an industry, attach inline.
   unindustried: {
