@@ -5,14 +5,16 @@ import { Modal, Table, Button, Upload, Alert, Tag, Progress, Input, Space, messa
 
 const client = generateClient();
 
-// Industry names in CSVs vary in case, spacing and dash style
-// ("Telecom -  Equipment", "Road Assets–Toll") — compare a normalized form.
+// Industry names in CSVs vary in case, spacing, punctuation and dash style
+// ("Telecom -  Equipment", "Road Assets–Toll", "E-Retail/ E-Commerce" vs
+// "E-Retail/E-Commerce", "Auto -Dealer" vs "Auto Dealer"). Compare letters and
+// digits only ('&' counts as "and").
 export const normName = (s) =>
   String(s || '')
+    .normalize('NFKD')
     .toLowerCase()
-    .replace(/[\u2010-\u2015\u2212]/g, '-') // en/em dashes, minus → '-'
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]/g, '');
 
 // Pull a value from a parsed CSV row by header name, case-insensitively.
 function pick(row, key) {
@@ -56,7 +58,7 @@ export function planIndustryMapping(csvRows, companies, industries) {
     seen.add(ISIN);
     if (!company) return { ...base, status: 'nocompany', reason: 'No company with this ISIN' };
     if (company.industryId) return { ...base, status: 'mapped', reason: 'Already mapped' };
-    if (!wanted || wanted === '-') return { ...base, status: 'noindustry', reason: 'No industry in file' };
+    if (!normName(wanted)) return { ...base, status: 'noindustry', reason: 'No industry in file' };
     const leaf = leafByName[normName(wanted)];
     if (leaf) return { ...base, status: 'update', industryId: leaf.id, industryName: leaf.name };
     if (nonLeafNames.has(normName(wanted))) {
