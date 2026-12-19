@@ -23,6 +23,7 @@ import {
   Tooltip,
 } from 'antd';
 import { parseShareholding, SHP_FIELDS, marketCapCr } from './shareholding';
+import IndustryMapping from './IndustryMapping';
 
 const client = generateClient();
 // Guard: the shareholding model/fields exist only once the schema is deployed.
@@ -89,6 +90,9 @@ export default function Companies() {
   const [exchanges, setExchanges] = useState([]);
   const [scripts, setScripts] = useState([]);
   const [exportLoading, setExportLoading] = useState(false);
+
+  // Industry mapping dialog (maps only companies with no industry)
+  const [mappingOpen, setMappingOpen] = useState(false);
 
   // Latest close per company (CurrentQuote) → calculated market cap
   const [closeByCompany, setCloseByCompany] = useState({});
@@ -979,6 +983,9 @@ export default function Companies() {
         <Upload accept=".csv" showUploadList={false} beforeUpload={parseUpdateFile}>
           <Button>Update CSV</Button>
         </Upload>
+        <Button onClick={() => setMappingOpen(true)} disabled={loading}>
+          Industry mapping
+        </Button>
         <Tooltip title={SHP_ENABLED ? undefined : 'Available after the next deploy (new ShareholdingPattern model)'}>
           <Button onClick={openHistory} disabled={!SHP_ENABLED}>
             Shareholding
@@ -1344,6 +1351,14 @@ export default function Companies() {
           scroll={{ y: 300 }}
         />
       </Modal>
+
+      <IndustryMapping
+        open={mappingOpen}
+        onClose={() => setMappingOpen(false)}
+        companies={companies}
+        industries={industries}
+        onSaved={load}
+      />
 
       {/* Shareholding: every imported quarter */}
       <Modal
