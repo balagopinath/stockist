@@ -757,29 +757,83 @@ export default function Companies() {
       });
     }
     const data = scopedExportList().map((c) => {
-      const row = {
-        name: c.name,
-        ISIN: c.ISIN,
-        industry: industryNameById[c.industryId] || '',
-        marketCap: c.marketCap ?? '',
-        totalShares: c.sharesOutstanding ?? '',
-        marketCapCalculatedCr: (() => {
-          const v = marketCapCr(c.sharesOutstanding, closeByCompany[c.id]);
-          return v == null ? '' : Math.round(v * 100) / 100;
-        })(),
-      };
+      const row = companyCsvRow(c);
       if (includeScript === 'YES') row[codeCol] = codeByCompany[c.id] || '';
       return row;
     });
     if (data.length === 0) return message.info('Nothing to export for this filter.');
+    downloadCsv(data, `companies-${new Date().toISOString().slice(0, 10)}.csv`);
+    setExportOpen(false);
+  }
+
+  // One row of the companies CSV (same columns as Export CSV).
+  function companyCsvRow(c) {
+    const calc = marketCapCr(c.sharesOutstanding, closeByCompany[c.id]);
+    return {
+      name: c.name,
+      ISIN: c.ISIN,
+      industry: industryNameById[c.industryId] || '',
+      marketCap: c.marketCap ?? '',
+      totalShares: c.sharesOutstanding ?? '',
+      marketCapCalculatedCr: calc == null ? '' : Math.round(calc * 100) / 100,
+    };
+  }
+
+  function downloadCsv(data, fileName) {
     const csv = Papa.unparse(data);
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `companies-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
-    setExportOpen(false);
+  }
+
+  // Companies not attached to a Basic Industry: no industry at all, or an
+  // industry at a higher level (one that still has sub-industries).
+  // Adds the company's NSE and BSE codes (from the Scripts master).
+  async function exportNotBasicIndustry() {
+    const notBasic = new Set([
+      ...noIndustryCompanies.map((c) => c.id),
+      ...wrongLevelCompanies.map((c) => c.id),
+    ]);
+    let codesOf;
+    try {
+      codesOf = await exchangeCodeLookup();
+    } catch (e) {
+      return message.error(`Couldn't load exchange codes: ${e.message}`);
+    }
+    const data = companies
+      .filter((c) => notBasic.has(c.id))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((c) => ({ ...companyCsvRow(c), ...codesOf(c.id) }));
+    if (data.length === 0) return message.info('Every company is at Basic Industry level.');
+    downloadCsv(data, `companies-not-basic-industry-${new Date().toISOString().slice(0, 10)}.csv`);
+    message.success(`Exported ${data.length} companies.`);
+  }
+
+  // Loads exchanges + scripts once; returns companyId → { 'NSE code', 'BSE code' }.
+  async function exchangeCodeLookup() {
+    let ex = exchanges;
+    let sc = scripts;
+    if (ex.length === 0 || sc.length === 0) {
+      [ex, sc] = await Promise.all([
+        client.models.Exchange ? listAll(client.models.Exchange) : [],
+        client.models.Script ? listAll(client.models.Script) : [],
+      ]);
+      setExchanges([...ex].sort((a, b) => (a.code || a.name).localeCompare(b.code || b.name)));
+      setScripts(sc);
+    }
+    const isEx = (e, re) => re.test(e.code || '') || re.test(e.name || '');
+    const nseIds = new Set(ex.filter((e) => isEx(e, /^nse$|national stock/i)).map((e) => e.id));
+    const bseIds = new Set(ex.filter((e) => isEx(e, /^bse$|bombay/i)).map((e) => e.id));
+    const nse = {};
+    const bse = {};
+    sc.forEach((s) => {
+      if (nseIds.has(s.exchangeId)) nse[s.companyId] = s.code;
+      if (bseIds.has(s.exchangeId)) bse[s.companyId] = s.code;
+    });
+    return (companyId) => ({ 'NSE code': nse[companyId] || '', 'BSE code': bse[companyId] || '' });
   }
 
   function downloadTemplate() {
@@ -974,6 +1028,18 @@ export default function Companies() {
           <Card
             size="small"
             title={`No industry (${noIndustryCompanies.length})`}
+            extra={
+              <Tooltip title="CSV of companies not attached to a Basic Industry (no industry, or a higher level). Export CSV columns plus NSE and BSE codes.">
+                <Button
+                  size="small"
+                  type="link"
+                  onClick={exportNotBasicIndustry}
+                  disabled={noIndustryCompanies.length + wrongLevelCompanies.length === 0}
+                >
+                  Export
+                </Button>
+              </Tooltip>
+            }
             styles={{ body: { padding: 0, maxHeight: 'calc(50vh - 140px)', overflow: 'auto' } }}
           >
             {noIndustryCompanies.length === 0 ? (
