@@ -16,12 +16,21 @@ import {
   message,
 } from 'antd';
 
+import { marketCapCr } from './shareholding';
+
 const client = generateClient();
 
 const money = (v) =>
   v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 const green = '#3f8600';
 const red = '#cf1322';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// '2026-09-30' -> '30 Sep 2026'
+const fmtDate = (iso) => {
+  const [y, m, d] = String(iso || '').split('-');
+  return y && m && d ? `${Number(d)} ${MONTHS[Number(m) - 1]} ${y}` : iso || '';
+};
+const crore = (v) => `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })} Cr`;
 const pnlSpan = (v) =>
   v == null ? '—' : <span style={{ color: v >= 0 ? green : red }}>{money(v)}</span>;
 
@@ -206,7 +215,7 @@ export default function StockHistory({ companyId, onChange }) {
       setLoading(true);
       try {
         const f = { companyId: { eq: companyId } };
-        const [details, books, sw, spec, fifo, coRes, industries, recEnt] = await Promise.all([
+        const [details, books, sw, spec, fifo, coRes, industries, recEnt, quoteRes, scripts, exchanges] = await Promise.all([
           client.models.TradeDetail ? listAll(client.models.TradeDetail, f) : [],
           client.models.TradeBook ? listAll(client.models.TradeBook) : [],
           client.models.RecoverySwing ? listAll(client.models.RecoverySwing, f) : [],
@@ -215,6 +224,11 @@ export default function StockHistory({ companyId, onChange }) {
           client.models.Company.get({ id: companyId }),
           client.models.Industry ? listAll(client.models.Industry) : [],
           client.models.RecoveryEntry ? listAll(client.models.RecoveryEntry, f) : [],
+          client.models.CurrentQuote
+            ? client.models.CurrentQuote.get({ companyId }).catch(() => null)
+            : null,
+          client.models.Script ? listAll(client.models.Script, f).catch(() => []) : [],
+          client.models.Exchange ? listAll(client.models.Exchange).catch(() => []) : [],
         ]);
         if (!active) return;
         // company profile + industry hierarchy path (root → basic industry)
@@ -228,10 +242,25 @@ export default function StockHistory({ companyId, onChange }) {
             path.unshift(cur.name);
             cur = cur.parentId ? indById[cur.parentId] : null;
           }
+          const q = quoteRes?.data;
+          const price = q ? q.close ?? q.ltp : null;
+          const calcCap = marketCapCr(co.sharesOutstanding, price);
           setProfile({
             name: co.name,
             ISIN: co.ISIN,
-            marketCap: co.marketCap,
+            marketCap: calcCap ?? co.marketCap,
+            marketCapCalculated: calcCap != null,
+            totalShares: co.sharesOutstanding,
+            sharesAsOf: co.sharesAsOf,
+            price,
+            priceAsOf: q?.asOfDate,
+            // one entry per exchange listing: { exchange code, exchange name, scrip code }
+            scripts: scripts
+              .map((s) => {
+                const ex = exchanges.find((e) => e.id === s.exchangeId);
+                return { id: s.id, exchange: ex?.code || ex?.name || '?', exchangeName: ex?.name, code: s.code };
+              })
+              .sort((a, b) => a.exchange.localeCompare(b.exchange)),
             industryPath: path,
           });
         }
@@ -397,8 +426,56 @@ export default function StockHistory({ companyId, onChange }) {
         <Descriptions size="small" column={{ xs: 1, sm: 2 }} bordered>
           <Descriptions.Item label="Company">{profile.name}</Descriptions.Item>
           <Descriptions.Item label="ISIN">{profile.ISIN || '—'}</Descriptions.Item>
+          <Descriptions.Item label="Scripts" span="filled">
+            {profile.scripts.length ? (
+              <Space size={[4, 4]} wrap>
+                {profile.scripts.map((s) => (
+                  <Tag key={s.id} title={s.exchangeName} style={{ marginInlineEnd: 0 }}>
+                    <Typography.Text type="secondary">{s.exchange}</Typography.Text>{' '}
+                    <Typography.Text copyable={{ text: s.code }}>{s.code}</Typography.Text>
+                  </Tag>
+                ))}
+              </Space>
+            ) : (
+              <span style={{ color: '#cf1322' }}>No scripts on any exchange</span>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Current price">
+            {profile.price == null ? (
+              '—'
+            ) : (
+              <>
+                {money(profile.price)}
+                {profile.priceAsOf && (
+                  <Typography.Text type="secondary"> · {fmtDate(profile.priceAsOf)}</Typography.Text>
+                )}
+              </>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Total shares">
+            {profile.totalShares == null ? (
+              '—'
+            ) : (
+              <>
+                {Number(profile.totalShares).toLocaleString('en-IN')}
+                {profile.sharesAsOf && (
+                  <Typography.Text type="secondary">
+                    {' '}· quarter ending {fmtDate(profile.sharesAsOf)}
+                  </Typography.Text>
+                )}
+              </>
+            )}
+          </Descriptions.Item>
           <Descriptions.Item label="Market cap">
-            {profile.marketCap == null ? '—' : `₹${Number(profile.marketCap).toLocaleString('en-IN')}`}
+            {profile.marketCap == null ? (
+              '—'
+            ) : profile.marketCapCalculated ? (
+              crore(profile.marketCap)
+            ) : (
+              <Typography.Text type="secondary" title="Manual figure: no share count or price">
+                {crore(profile.marketCap)}
+              </Typography.Text>
+            )}
           </Descriptions.Item>
           <Descriptions.Item label="Industry">
             {profile.industryPath.length ? (
