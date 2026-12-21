@@ -1519,7 +1519,7 @@ export default function Companies() {
                     <Button type="link" size="small" onClick={() => setHistQuarter(r.quarterEnd)}>
                       View
                     </Button>
-                    <Tooltip title="CSV of companies with no data for this quarter (company, ISIN, BSE code)">
+                    <Tooltip title="CSV of companies with no data for this quarter (company, ISIN, BSE code, NSE code)">
                       <Button type="link" size="small" onClick={() => exportMissing(r)}>
                         Export missing
                       </Button>
