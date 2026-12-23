@@ -13,9 +13,10 @@ import {
   Table,
   Tag,
   Segmented,
+  Popconfirm,
   message,
 } from 'antd';
-import { parseBhavRows, mergeBhav } from './bhavcopy';
+import { parseBhavRows, mergeBhav, findIsinChanges } from './bhavcopy';
 
 const client = generateClient();
 
@@ -50,7 +51,9 @@ export default function DailyPrices() {
   const [latest, setLatest] = useState(null); // most recent asOfDate seen
   const [uploads, setUploads] = useState([]); // upload history
   const [files, setFiles] = useState({}); // { BSE?, NSE? } parsed bhavcopies, same date
-  const [view, setView] = useState('BSE'); // preview: BSE | NSE | missing
+  const [view, setView] = useState('BSE'); // preview: BSE | NSE | missing | isin
+  const [codes, setCodes] = useState({}); // exchange → script code → companyId
+  const [updatingIsin, setUpdatingIsin] = useState(false);
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState(0);
 
@@ -84,13 +87,36 @@ export default function DailyPrices() {
     }
   }
 
+  // Script codes, only for spotting changed ISINs — best-effort.
+  async function loadCodes() {
+    try {
+      const [exchanges, scripts] = await Promise.all([
+        listAll(client.models.Exchange),
+        listAll(client.models.Script),
+      ]);
+      const nameById = Object.fromEntries(
+        exchanges.map((e) => [e.id, String(e.code || '').trim().toUpperCase()])
+      );
+      const m = { BSE: {}, NSE: {} };
+      scripts.forEach((s) => {
+        const ex = m[nameById[s.exchangeId]];
+        if (ex) ex[String(s.code || '').trim().toUpperCase()] = s.companyId;
+      });
+      setCodes(m);
+    } catch (e) {
+      message.warning(`Changed ISINs can't be detected: ${e.message}`);
+    }
+  }
+
   useEffect(() => {
     load();
+    loadCodes();
   }, []);
 
   const fileDate = files.BSE?.date || files.NSE?.date || null;
   const hasFiles = !!fileDate;
   const { quotes, missing, skipped } = useMemo(() => mergeBhav(files, companies), [files, companies]);
+  const isinChanges = useMemo(() => findIsinChanges(files, companies, codes), [files, companies, codes]);
   const fromBse = quotes.filter((r) => r.exchange === 'BSE');
   const fromNse = quotes.filter((r) => r.exchange === 'NSE');
 
@@ -132,6 +158,27 @@ export default function DailyPrices() {
     } catch (e) {
       message.error(`Could not read file: ${e.message}`);
     }
+  }
+
+  // Save the new ISINs on the company master. The preview then re-matches, so
+  // these companies are included in the import.
+  async function updateIsins(changes) {
+    setUpdatingIsin(true);
+    const saved = {};
+    const failed = [];
+    await inBatches(changes, 5, async (c) => {
+      try {
+        const { errors } = await client.models.Company.update({ id: c.companyId, ISIN: c.to });
+        if (errors) throw new Error(errors.map((e) => e.message).join(', '));
+        saved[c.companyId] = c.to;
+      } catch (e) {
+        failed.push(`${c.companyName}: ${e.message}`);
+      }
+    });
+    setCompanies((cur) => cur.map((c) => (saved[c.id] ? { ...c, ISIN: saved[c.id] } : c)));
+    setUpdatingIsin(false);
+    if (failed.length) message.error(`${failed.length} ISIN update(s) failed — ${failed[0]}`);
+    else message.success(`Updated ${changes.length} ISIN(s).`);
   }
 
   async function runImport() {
@@ -236,6 +283,24 @@ export default function DailyPrices() {
     },
   ];
 
+  const isinColumns = [
+    { title: 'Company', dataIndex: 'companyName', ellipsis: true },
+    { title: 'Code', dataIndex: 'code', width: 150, render: (v, r) => `${r.exchange} ${v}` },
+    { title: 'ISIN in master', dataIndex: 'from', width: 140 },
+    { title: 'ISIN in file', dataIndex: 'to', width: 140 },
+    { title: 'Close', dataIndex: 'close', align: 'right', width: 100 },
+    {
+      title: '',
+      key: 'action',
+      width: 90,
+      render: (_, r) => (
+        <Button type="link" size="small" disabled={importing} onClick={() => updateIsins([r])}>
+          Update
+        </Button>
+      ),
+    },
+  ];
+
   return (
     <Space direction="vertical" size="middle" style={{ display: 'flex' }}>
       <div>
@@ -274,7 +339,7 @@ export default function DailyPrices() {
         <Button
           type="primary"
           loading={importing}
-          disabled={quotes.length === 0}
+          disabled={quotes.length === 0 || updatingIsin}
           onClick={runImport}
         >
           Import {quotes.length || ''}
@@ -304,6 +369,30 @@ export default function DailyPrices() {
           }
         />
       )}
+      {isinChanges.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`ISIN changed for ${isinChanges.length} companies`}
+          description="They are in the file under a new ISIN, so they get no price until it is updated here. A new ISIN usually means a share split: check total shares and any holdings afterwards."
+          action={
+            <Space>
+              <Button size="small" onClick={() => setView('isin')}>
+                Review
+              </Button>
+              <Popconfirm
+                title={`Update the ISIN of ${isinChanges.length} companies?`}
+                okText="Update"
+                onConfirm={() => updateIsins(isinChanges)}
+              >
+                <Button size="small" type="primary" loading={updatingIsin} disabled={importing}>
+                  Update all
+                </Button>
+              </Popconfirm>
+            </Space>
+          }
+        />
+      )}
       {importing && <Progress percent={progress} />}
 
       {hasFiles && (
@@ -315,11 +404,13 @@ export default function DailyPrices() {
               { value: 'BSE', label: `From BSE (${fromBse.length})` },
               { value: 'NSE', label: `From NSE (${fromNse.length})` },
               { value: 'missing', label: `No price (${missing.length})` },
+              { value: 'isin', label: `ISIN changed (${isinChanges.length})` },
             ]}
           />
           <Table
             key={view}
             rowKey={view === 'missing' ? 'id' : 'companyId'}
+            loading={updatingIsin}
             size="small"
             columns={
               view === 'missing'
@@ -327,9 +418,11 @@ export default function DailyPrices() {
                     { title: 'Company', dataIndex: 'name', ellipsis: true },
                     { title: 'ISIN', dataIndex: 'ISIN', width: 160 },
                   ]
-                : previewColumns
+                : view === 'isin'
+                  ? isinColumns
+                  : previewColumns
             }
-            dataSource={view === 'missing' ? missing : view === 'NSE' ? fromNse : fromBse}
+            dataSource={{ BSE: fromBse, NSE: fromNse, missing, isin: isinChanges }[view]}
             pagination={{ defaultPageSize: 10, showSizeChanger: true }}
             scroll={{ y: 320 }}
           />

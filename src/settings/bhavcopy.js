@@ -20,7 +20,8 @@ export function parseBhavRows(csvRows) {
     .map((raw) => ({
       exchange: pick(raw, 'Src').toUpperCase(),
       isin: pick(raw, 'ISIN').toUpperCase(),
-      symbol: pick(raw, 'TckrSymb'),
+      symbol: pick(raw, 'TckrSymb').toUpperCase(),
+      scripCode: pick(raw, 'FinInstrmId'),
       series: pick(raw, 'SctySrs').toUpperCase(),
       date: pick(raw, 'TradDt'),
       open: num(pick(raw, 'OpnPric')),
@@ -92,4 +93,47 @@ export function mergeBhav(files, companies) {
     missing: companies.filter((c) => !chosen[c.id]),
     skipped,
   };
+}
+
+// ISIN = 7-char issuer + 2-char security type + 2-digit version + check digit.
+// A split/consolidation keeps the first 9 and raises the version.
+const isNewerIsin = (from, to) =>
+  /^INE\w{6}\d{3}$/.test(from) &&
+  /^INE\w{6}\d{3}$/.test(to) &&
+  from.slice(0, 9) === to.slice(0, 9) &&
+  Number(to.slice(9, 11)) > Number(from.slice(9, 11));
+
+/**
+ * Companies whose master ISIN is out of date: the ISIN isn't in the file(s) but
+ * the company's NSE symbol / BSE code is, under a newer ISIN of the same issuer.
+ * Only ever moves forward, so a file from before a split suggests nothing.
+ * @param codes { NSE: { [symbol]: companyId }, BSE: { [scripCode]: companyId } }
+ * @returns [{ companyId, companyName, from, to, exchange, code, close }]
+ */
+export function findIsinChanges(files, companies, codes) {
+  const loaded = ['BSE', 'NSE'].filter((x) => files[x]);
+  const inFile = new Set(loaded.flatMap((x) => files[x].rows.map((r) => r.isin)));
+  const isinOf = (c) => (c.ISIN || '').trim().toUpperCase();
+  const taken = new Set(companies.map(isinOf));
+  const byId = Object.fromEntries(companies.map((c) => [c.id, c]));
+
+  const found = {}; // companyId → change, or null when the exchanges disagree
+  loaded.forEach((exchange) => {
+    files[exchange].rows.forEach((r) => {
+      if (exchange === 'NSE' && r.series === 'BL') return;
+      const code = exchange === 'NSE' ? r.symbol : r.scripCode;
+      const c = byId[codes[exchange]?.[code]];
+      if (!c || inFile.has(isinOf(c)) || taken.has(r.isin) || !isNewerIsin(isinOf(c), r.isin)) return;
+      if (c.id in found) {
+        if (found[c.id] && found[c.id].to !== r.isin) found[c.id] = null;
+        return;
+      }
+      found[c.id] = {
+        companyId: c.id, companyName: c.name, from: isinOf(c), to: r.isin, exchange, code, close: r.close,
+      };
+    });
+  });
+  return Object.values(found)
+    .filter(Boolean)
+    .sort((a, b) => a.companyName.localeCompare(b.companyName));
 }
