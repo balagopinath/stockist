@@ -11,21 +11,13 @@ import {
   Statistic,
   Card,
   Table,
+  Tag,
+  Segmented,
   message,
 } from 'antd';
+import { parseBhavRows, mergeBhav } from './bhavcopy';
 
 const client = generateClient();
-
-function pick(row, key) {
-  const found = Object.keys(row).find(
-    (k) => k.trim().toLowerCase() === key.toLowerCase()
-  );
-  return found ? String(row[found] ?? '').trim() : '';
-}
-const num = (v) => {
-  const n = Number(String(v).replace(/,/g, ''));
-  return Number.isFinite(n) ? n : null;
-};
 
 async function listAll(model) {
   let all = [];
@@ -57,8 +49,8 @@ export default function DailyPrices() {
   const [loading, setLoading] = useState(true);
   const [latest, setLatest] = useState(null); // most recent asOfDate seen
   const [uploads, setUploads] = useState([]); // upload history
-  const [rows, setRows] = useState([]); // parsed + resolved
-  const [fileDate, setFileDate] = useState(null);
+  const [files, setFiles] = useState({}); // { BSE?, NSE? } parsed bhavcopies, same date
+  const [view, setView] = useState('BSE'); // preview: BSE | NSE | missing
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState(0);
 
@@ -96,54 +88,54 @@ export default function DailyPrices() {
     load();
   }, []);
 
-  const isinToCompanyId = useMemo(() => {
-    const m = {};
-    companies.forEach((c) => {
-      if (c.ISIN) m[c.ISIN.toLowerCase()] = c.id;
-    });
-    return m;
-  }, [companies]);
+  const fileDate = files.BSE?.date || files.NSE?.date || null;
+  const hasFiles = !!fileDate;
+  const { quotes, missing, skipped } = useMemo(() => mergeBhav(files, companies), [files, companies]);
+  const fromBse = quotes.filter((r) => r.exchange === 'BSE');
+  const fromNse = quotes.filter((r) => r.exchange === 'NSE');
 
-  function handleFile(file) {
-    Papa.parse(file, {
-      header: true,
-      skipEmptyLines: true,
-      complete: ({ data }) => {
-        let date = null;
-        const parsed = data
-          .map((raw) => {
-            const isin = pick(raw, 'ISIN');
-            const d = pick(raw, 'TradDt');
-            if (d) date = d;
-            const companyId = isinToCompanyId[isin.toLowerCase()];
-            return {
-              companyId,
-              isin,
-              date: d,
-              open: num(pick(raw, 'OpnPric')),
-              high: num(pick(raw, 'HghPric')),
-              low: num(pick(raw, 'LwPric')),
-              close: num(pick(raw, 'ClsPric')),
-              ltp: num(pick(raw, 'LastPric')),
-              prevClose: num(pick(raw, 'PrvsClsgPric')),
-              volume: num(pick(raw, 'TtlTradgVol')),
-              tradedValue: num(pick(raw, 'TtlTrfVal')),
-            };
-          })
-          .filter((r) => r.date); // ignore blank lines
-        setFileDate(date);
-        setRows(parsed);
-      },
-      error: (err) => message.error(`Could not read file: ${err.message}`),
-    });
-    return false;
+  // Load the selected file(s): one per exchange, all for the same date. A file
+  // for the date already loaded is added to it; a different date starts over.
+  async function handleFiles(list) {
+    try {
+      const parsed = await Promise.all(
+        list.map(
+          (file) =>
+            new Promise((resolve, reject) => {
+              Papa.parse(file, {
+                header: true,
+                skipEmptyLines: true,
+                complete: ({ data }) => {
+                  try {
+                    resolve({ ...parseBhavRows(data), fileName: file.name });
+                  } catch (e) {
+                    reject(new Error(`${file.name}: ${e.message}`));
+                  }
+                },
+                error: (e) => reject(new Error(`${file.name}: ${e.message}`)),
+              });
+            })
+        )
+      );
+      if (new Set(parsed.map((p) => p.date)).size > 1) {
+        throw new Error('the files are for different dates — choose one day at a time');
+      }
+      if (new Set(parsed.map((p) => p.exchange)).size < parsed.length) {
+        throw new Error('choose one BSE file and one NSE file');
+      }
+      const picked = Object.fromEntries(parsed.map((p) => [p.exchange, p]));
+      setFiles((cur) => {
+        const curDate = cur.BSE?.date || cur.NSE?.date;
+        return curDate === parsed[0].date ? { ...cur, ...picked } : picked;
+      });
+      setView(picked.BSE ? 'BSE' : 'NSE');
+    } catch (e) {
+      message.error(`Could not read file: ${e.message}`);
+    }
   }
 
-  const matched = rows.filter((r) => r.companyId);
-  const skipped = rows.length - matched.length;
-
   async function runImport() {
-    if (matched.length === 0) return message.info('No matching companies in file.');
+    if (quotes.length === 0) return message.info('No matching companies in file.');
     setImporting(true);
     setProgress(0);
 
@@ -154,8 +146,9 @@ export default function DailyPrices() {
     });
 
     let failed = 0;
+    let kept = 0; // NSE rows where the day already had a price
     await inBatches(
-      matched,
+      quotes,
       25,
       async (r) => {
         // DailyQuote: upsert by (companyId, date)
@@ -172,7 +165,19 @@ export default function DailyPrices() {
           tradedValue: r.tradedValue,
         };
         let res = await client.models.DailyQuote.create(dq);
-        if (res.errors) res = await client.models.DailyQuote.update(dq);
+        if (res.errors && r.exchange === 'NSE') {
+          // NSE only fills gaps: never replace a price already saved for the day
+          const { data: existing } = await client.models.DailyQuote.get({
+            companyId: r.companyId,
+            date: r.date,
+          });
+          if (existing) {
+            kept += 1;
+            return;
+          }
+        } else if (res.errors) {
+          res = await client.models.DailyQuote.update(dq);
+        }
         if (res.errors) {
           failed += 1;
           return;
@@ -194,14 +199,14 @@ export default function DailyPrices() {
           : await client.models.CurrentQuote.create(cq);
         if (cres.errors) await client.models.CurrentQuote.update(cq);
       },
-      (done) => setProgress(Math.round((done / matched.length) * 100))
+      (done) => setProgress(Math.round((done / quotes.length) * 100))
     );
 
     // log this upload
     try {
       await client.models.PriceUpload.create({
         date: fileDate,
-        quotes: matched.length - failed,
+        quotes: quotes.length - failed - kept,
         skipped,
       });
     } catch {
@@ -209,15 +214,17 @@ export default function DailyPrices() {
     }
 
     setImporting(false);
-    setRows([]);
-    setFileDate(null);
-    if (failed) message.warning(`Imported with ${failed} failures.`);
-    else message.success(`Imported ${matched.length} quotes for ${fileDate}.`);
+    setFiles({});
+    const keptText = kept ? ` ${kept} already had a price for the day and were kept.` : '';
+    if (failed) message.warning(`Imported with ${failed} failures.${keptText}`);
+    else message.success(`Imported ${quotes.length - kept} quotes for ${fileDate}.${keptText}`);
     load();
   }
 
   const previewColumns = [
-    { title: 'ISIN', dataIndex: 'isin' },
+    { title: 'Company', dataIndex: 'companyName', ellipsis: true },
+    { title: 'ISIN', dataIndex: 'isin', width: 140 },
+    { title: 'Series', dataIndex: 'series', width: 80 },
     { title: 'Close', dataIndex: 'close', align: 'right' },
     { title: 'LTP', dataIndex: 'ltp', align: 'right' },
     { title: 'Prev close', dataIndex: 'prevClose', align: 'right' },
@@ -236,8 +243,8 @@ export default function DailyPrices() {
           Daily Prices
         </Typography.Title>
         <Typography.Text type="secondary">
-          Upload the daily bhavcopy — it updates price history and the latest
-          quote per company.
+          Upload the day&apos;s BSE and NSE bhavcopies together. BSE prices are used
+          first; NSE fills the companies BSE has no price for.
         </Typography.Text>
       </div>
 
@@ -249,38 +256,84 @@ export default function DailyPrices() {
       </Card>
 
       <div style={{ display: 'flex', gap: 8 }}>
-        <Upload accept=".csv,.CSV" showUploadList={false} beforeUpload={handleFile}>
-          <Button>{rows.length ? 'Choose another file' : 'Choose bhavcopy CSV'}</Button>
+        <Upload
+          accept=".csv,.CSV"
+          multiple
+          showUploadList={false}
+          disabled={loading || importing}
+          // antd calls this once per file; handle the whole selection on the first
+          beforeUpload={(f, list) => {
+            if (f === list[0]) handleFiles(list);
+            return false;
+          }}
+        >
+          <Button disabled={loading || importing}>
+            {hasFiles ? 'Add or change files' : 'Choose bhavcopy CSVs (BSE + NSE)'}
+          </Button>
         </Upload>
         <Button
           type="primary"
           loading={importing}
-          disabled={matched.length === 0}
+          disabled={quotes.length === 0}
           onClick={runImport}
         >
-          Import {matched.length ? `${matched.length}` : ''}
+          Import {quotes.length || ''}
         </Button>
       </div>
 
-      {rows.length > 0 && (
+      {hasFiles && (
         <Alert
-          type="info"
+          type={files.BSE && files.NSE ? 'info' : 'warning'}
           showIcon
-          message={`File date ${fileDate || '—'} · ${matched.length} matched · ${skipped} skipped (no company for ISIN)`}
-          description="Matched rows update DailyQuote (history) and CurrentQuote (latest, if newer). Unmatched ISINs are ignored."
+          message={`${fileDate} · ${fromBse.length} from BSE · ${fromNse.length} from NSE · ${missing.length} companies with no price`}
+          description={
+            <>
+              <Space size={4} wrap>
+                {['BSE', 'NSE'].map((x) => (
+                  <Tag key={x} color={files[x] ? 'green' : 'default'}>
+                    {x}: {files[x]?.fileName || 'not loaded'}
+                  </Tag>
+                ))}
+              </Space>
+              <div style={{ marginTop: 4 }}>
+                {!files.NSE && 'Without the NSE file, companies listed only on NSE get no price. '}
+                {!files.BSE && 'Without the BSE file, NSE prices are saved only where the day has no price yet. '}
+                {skipped.toLocaleString('en-IN')} file rows skipped (ISIN not in the company master).
+              </div>
+            </>
+          }
         />
       )}
       {importing && <Progress percent={progress} />}
 
-      {rows.length > 0 && (
-        <Table
-          rowKey={(_, i) => i}
-          size="small"
-          columns={previewColumns}
-          dataSource={matched}
-          pagination={{ pageSize: 10, showSizeChanger: true }}
-          scroll={{ y: 320 }}
-        />
+      {hasFiles && (
+        <>
+          <Segmented
+            value={view}
+            onChange={setView}
+            options={[
+              { value: 'BSE', label: `From BSE (${fromBse.length})` },
+              { value: 'NSE', label: `From NSE (${fromNse.length})` },
+              { value: 'missing', label: `No price (${missing.length})` },
+            ]}
+          />
+          <Table
+            key={view}
+            rowKey={view === 'missing' ? 'id' : 'companyId'}
+            size="small"
+            columns={
+              view === 'missing'
+                ? [
+                    { title: 'Company', dataIndex: 'name', ellipsis: true },
+                    { title: 'ISIN', dataIndex: 'ISIN', width: 160 },
+                  ]
+                : previewColumns
+            }
+            dataSource={view === 'missing' ? missing : view === 'NSE' ? fromNse : fromBse}
+            pagination={{ defaultPageSize: 10, showSizeChanger: true }}
+            scroll={{ y: 320 }}
+          />
+        </>
       )}
 
       <Typography.Title level={5} style={{ marginBottom: 0 }}>
