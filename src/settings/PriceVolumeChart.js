@@ -6,13 +6,14 @@ const PRICE = '#1677ff';
 const VOLUME = '#a6adb8';
 const GRID = '#f0f0f0';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const PERIODS = [
-  { value: 1, label: '1M' },
-  { value: 3, label: '3M' },
-  { value: 6, label: '6M' },
-  { value: 12, label: '1Y' },
-  { value: 0, label: 'All' },
-];
+const PERIODS = {
+  '1W': { days: 7 },
+  '1M': { months: 1 },
+  '3M': { months: 3 },
+  '6M': { months: 6 },
+  '1Y': { months: 12 },
+  All: {},
+};
 
 // '2026-09-30' -> '30 Sep' / '30 Sep 2026'
 const fmtDay = (iso, withYear) => {
@@ -30,12 +31,16 @@ const niceStep = (v, steps = [1, 2, 2.5, 5, 10]) => {
   return steps.find((m) => m * p >= v * (1 - 1e-9)) * p;
 };
 
-// Keep the rows of the last `months` months, counted back from the newest row.
-export function lastMonths(rows, months) {
-  if (!months || !rows.length) return rows;
+// Keep the rows of one period ('1W', '3M', '1Y', 'All'), counted back from the
+// newest row.
+export function lastPeriod(rows, period) {
+  const { days = 0, months = 0 } = PERIODS[period];
+  if (!(days || months) || !rows.length) return rows;
   const [y, m, d] = rows[rows.length - 1].date.split('-').map(Number);
-  const lastDay = new Date(Date.UTC(y, m - months, 0)).getUTCDate();
-  const from = new Date(Date.UTC(y, m - 1 - months, Math.min(d, lastDay))).toISOString().slice(0, 10);
+  const lastDay = new Date(Date.UTC(y, m - months, 0)).getUTCDate(); // 31 Mar − 1M = 28 Feb
+  const from = new Date(Date.UTC(y, m - 1 - months, Math.min(d, lastDay) - days))
+    .toISOString()
+    .slice(0, 10);
   return rows.filter((r) => r.date >= from);
 }
 
@@ -130,13 +135,13 @@ export function buildOption(rows) {
  * rows: [{ date, price, volume }], oldest first, at least one.
  */
 export default function PriceVolumeChart({ rows }) {
-  const [months, setMonths] = useState(6);
-  const option = useMemo(() => buildOption(lastMonths(rows, months)), [rows, months]);
+  const [period, setPeriod] = useState('6M');
+  const option = useMemo(() => buildOption(lastPeriod(rows, period)), [rows, period]);
 
   return (
     <div style={{ height: '100%', minHeight: 180, display: 'flex', flexDirection: 'column' }}>
       <div style={{ textAlign: 'right' }}>
-        <Segmented size="small" value={months} onChange={setMonths} options={PERIODS} />
+        <Segmented size="small" value={period} onChange={setPeriod} options={Object.keys(PERIODS)} />
       </div>
       <div style={{ flex: 1, minHeight: 0 }}>
         <EChart height="100%" option={option} />
