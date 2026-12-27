@@ -994,6 +994,27 @@ export default function Dashboard() {
         !mySub || !p.owner || p.owner.startsWith(mySub) || (myUsername && p.owner.includes(myUsername));
       const portfolio = allPortfolio.filter(isMine);
       const companyById = Object.fromEntries(companies.map((c) => [c.id, c]));
+      // script code per company on one exchange
+      const codesOn = (code) => {
+        const ex = exchanges.find(
+          (e) => (e.code || '').toUpperCase() === code || (e.name || '').toUpperCase().includes(code)
+        );
+        const m = {};
+        scripts.forEach((sc) => {
+          if (ex && sc.exchangeId === ex.id) m[sc.companyId] = sc.code;
+        });
+        return m;
+      };
+      const nseCodeByCompany = codesOn('NSE');
+      const bseCodeByCompany = codesOn('BSE');
+      // Name shown in every widget: "Wipro Ltd. (WIPRO)" — NSE code, else BSE
+      // code, else just the name.
+      const companyLabel = (id) => {
+        const name = companyById[id]?.name;
+        if (!name) return '—';
+        const code = nseCodeByCompany[id] || bseCodeByCompany[id];
+        return code ? `${name} (${code})` : name;
+      };
       // current price + prev close per company
       const priceByCompany = {};
       const prevCloseByCompany = {};
@@ -1028,7 +1049,7 @@ export default function Dashboard() {
         const specInvested = s[cid]?.cost ?? f[cid].cost;
         return {
           companyId: cid,
-          companyName: companyById[cid]?.name ?? '—',
+          companyName: companyLabel(cid),
           qty,
           avg: qty > 0 ? specInvested / qty : 0,
           invested: specInvested,
@@ -1054,7 +1075,7 @@ export default function Dashboard() {
         if (perShare <= 0) return; // only lots in profit
         const g = (profByCompany[l.companyId] = profByCompany[l.companyId] || {
           companyId: l.companyId,
-          companyName: companyById[l.companyId]?.name ?? '—',
+          companyName: companyLabel(l.companyId),
           price,
           count: 0,
           qty: 0,
@@ -1094,7 +1115,7 @@ export default function Dashboard() {
             : null;
         buyBackOps.push({
           companyId: p.companyId,
-          companyName: companyById[p.companyId]?.name ?? '—',
+          companyName: companyLabel(p.companyId),
           currentQty,
           benchmark: p.benchmarkQty,
           shortfall,
@@ -1126,21 +1147,11 @@ export default function Dashboard() {
         holdersByCompany[p.companyId] = (holdersByCompany[p.companyId] || 0) + 1;
       });
       const inAnyPortfolio = new Set(allPortfolio.map((p) => p.companyId));
-      // NSE ticker per company (for searching/identifying the right company)
-      const nseExchange = exchanges.find(
-        (e) => (e.code || '').toUpperCase() === 'NSE' || (e.name || '').toUpperCase().includes('NSE')
-      );
-      const nseCodeByCompany = {};
-      scripts.forEach((sc) => {
-        if (nseExchange && sc.exchangeId === nseExchange.id) {
-          nseCodeByCompany[sc.companyId] = sc.code;
-        }
-      });
       const unindustried = companies
         .filter((c) => inAnyPortfolio.has(c.id) && !c.industryId)
         .map((c) => ({
           companyId: c.id,
-          companyName: c.name,
+          companyName: companyLabel(c.id),
           ISIN: c.ISIN,
           nseCode: nseCodeByCompany[c.id] || null,
           holders: holdersByCompany[c.id] || 0,
@@ -1228,7 +1239,7 @@ export default function Dashboard() {
         const h = rowByCompany[c.id];
         const rec = {
           companyId: c.id,
-          companyName: c.name,
+          companyName: companyLabel(c.id),
           path: [0, 1, 2, 3].map((d) => (chain[d] ? chain[d].id : UNCLASSIFIED)),
           pathNames: [0, 1, 2, 3].map((d) => (chain[d] ? chain[d].name : null)),
           mcap,
