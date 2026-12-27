@@ -309,7 +309,8 @@ export default function DailyPrices() {
         </Typography.Title>
         <Typography.Text type="secondary">
           Upload the day&apos;s BSE and NSE bhavcopies together. BSE prices are used
-          first; NSE fills the companies BSE has no price for.
+          first; NSE fills the companies BSE has no price for. Volume is both
+          exchanges added together.
         </Typography.Text>
       </div>
 
@@ -361,8 +362,8 @@ export default function DailyPrices() {
                 ))}
               </Space>
               <div style={{ marginTop: 4 }}>
-                {!files.NSE && 'Without the NSE file, companies listed only on NSE get no price. '}
-                {!files.BSE && 'Without the BSE file, NSE prices are saved only where the day has no price yet. '}
+                {!files.NSE && 'Without the NSE file, companies listed only on NSE get no price and volume is BSE only. '}
+                {!files.BSE && 'Without the BSE file, NSE prices are saved only where the day has no price yet, and volume is NSE only. '}
                 {skipped.toLocaleString('en-IN')} file rows skipped (ISIN not in the company master).
               </div>
             </>

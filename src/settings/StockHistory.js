@@ -6,7 +6,6 @@ import {
   Typography,
   Space,
   Statistic,
-  Divider,
   Descriptions,
   Segmented,
   Tabs,
@@ -17,8 +16,13 @@ import {
 } from 'antd';
 
 import { marketCapCr } from './shareholding';
+import CompanyDashboard from './CompanyDashboard';
+import './StockHistory.css';
 
 const client = generateClient();
+
+// Modal body for this dialog: same height whatever the tab holds (see the CSS)
+export const COMPANY_DIALOG_STYLES = { body: { height: 'calc(100vh - 140px)', overflow: 'auto' } };
 
 const money = (v) =>
   v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -151,8 +155,9 @@ function TradeAllocations({ detailId, lotById, swings = [] }) {
 }
 
 /**
- * Full holding history for one stock: every trade over time (buys, sells,
- * intraday), the lots currently held, and any recovery swings.
+ * Company dialog: company details, then two tabs. Dashboard = widgets the
+ * user picks and arranges. Trading = holding totals plus every trade over time (buys,
+ * sells, intraday), the lots currently held, and any recovery swings.
  */
 export default function StockHistory({ companyId, onChange }) {
   const [loading, setLoading] = useState(true);
@@ -420,77 +425,19 @@ export default function StockHistory({ companyId, onChange }) {
     return r.side === 'BUY' ? <Tag color="geekblue">Buy</Tag> : <Tag color="gold">Sell</Tag>;
   };
 
-  return (
+  const dashboard = (
+    <CompanyDashboard
+      companyId={companyId}
+      loading={loading}
+      price={profile?.price}
+      specLots={specLots}
+      timeline={timeline}
+      realized={realized}
+    />
+  );
+
+  const trading = (
     <Space direction="vertical" size="middle" style={{ display: 'flex' }}>
-      {profile && (
-        <Descriptions size="small" column={{ xs: 1, sm: 2 }} bordered>
-          <Descriptions.Item label="Company">{profile.name}</Descriptions.Item>
-          <Descriptions.Item label="ISIN">{profile.ISIN || '—'}</Descriptions.Item>
-          <Descriptions.Item label="Scripts" span="filled">
-            {profile.scripts.length ? (
-              <Space size={[4, 4]} wrap>
-                {profile.scripts.map((s) => (
-                  <Tag key={s.id} title={s.exchangeName} style={{ marginInlineEnd: 0 }}>
-                    <Typography.Text type="secondary">{s.exchange}</Typography.Text>{' '}
-                    <Typography.Text copyable={{ text: s.code }}>{s.code}</Typography.Text>
-                  </Tag>
-                ))}
-              </Space>
-            ) : (
-              <span style={{ color: '#cf1322' }}>No scripts on any exchange</span>
-            )}
-          </Descriptions.Item>
-          <Descriptions.Item label="Current price">
-            {profile.price == null ? (
-              '—'
-            ) : (
-              <>
-                {money(profile.price)}
-                {profile.priceAsOf && (
-                  <Typography.Text type="secondary"> · {fmtDate(profile.priceAsOf)}</Typography.Text>
-                )}
-              </>
-            )}
-          </Descriptions.Item>
-          <Descriptions.Item label="Total shares">
-            {profile.totalShares == null ? (
-              '—'
-            ) : (
-              <>
-                {Number(profile.totalShares).toLocaleString('en-IN')}
-                {profile.sharesAsOf && (
-                  <Typography.Text type="secondary">
-                    {' '}· quarter ending {fmtDate(profile.sharesAsOf)}
-                  </Typography.Text>
-                )}
-              </>
-            )}
-          </Descriptions.Item>
-          <Descriptions.Item label="Market cap">
-            {profile.marketCap == null ? (
-              '—'
-            ) : profile.marketCapCalculated ? (
-              crore(profile.marketCap)
-            ) : (
-              <Typography.Text type="secondary" title="Manual figure: no share count or price">
-                {crore(profile.marketCap)}
-              </Typography.Text>
-            )}
-          </Descriptions.Item>
-          <Descriptions.Item label="Industry">
-            {profile.industryPath.length ? (
-              profile.industryPath.map((n, i) => (
-                <span key={i}>
-                  {i > 0 && <span style={{ color: '#bbb' }}> › </span>}
-                  {i === profile.industryPath.length - 1 ? <strong>{n}</strong> : n}
-                </span>
-              ))
-            ) : (
-              <span style={{ color: '#cf1322' }}>No industry attached</span>
-            )}
-          </Descriptions.Item>
-        </Descriptions>
-      )}
       <Space size="large" wrap>
         <Statistic title="Held (FIFO)" value={heldFifo.toLocaleString('en-IN')} />
         <Statistic
@@ -716,5 +663,87 @@ export default function StockHistory({ companyId, onChange }) {
         ]}
       />
     </Space>
+  );
+
+  return (
+    <div className="company-dialog">
+      {profile && (
+        <Descriptions size="small" column={{ xs: 1, sm: 2 }} bordered>
+          <Descriptions.Item label="Company">{profile.name}</Descriptions.Item>
+          <Descriptions.Item label="ISIN">{profile.ISIN || '—'}</Descriptions.Item>
+          <Descriptions.Item label="Scripts" span="filled">
+            {profile.scripts.length ? (
+              <Space size={[4, 4]} wrap>
+                {profile.scripts.map((s) => (
+                  <Tag key={s.id} title={s.exchangeName} style={{ marginInlineEnd: 0 }}>
+                    <Typography.Text type="secondary">{s.exchange}</Typography.Text>{' '}
+                    <Typography.Text copyable={{ text: s.code }}>{s.code}</Typography.Text>
+                  </Tag>
+                ))}
+              </Space>
+            ) : (
+              <span style={{ color: '#cf1322' }}>No scripts on any exchange</span>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Current price">
+            {profile.price == null ? (
+              '—'
+            ) : (
+              <>
+                {money(profile.price)}
+                {profile.priceAsOf && (
+                  <Typography.Text type="secondary"> · {fmtDate(profile.priceAsOf)}</Typography.Text>
+                )}
+              </>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Total shares">
+            {profile.totalShares == null ? (
+              '—'
+            ) : (
+              <>
+                {Number(profile.totalShares).toLocaleString('en-IN')}
+                {profile.sharesAsOf && (
+                  <Typography.Text type="secondary">
+                    {' '}· quarter ending {fmtDate(profile.sharesAsOf)}
+                  </Typography.Text>
+                )}
+              </>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Market cap">
+            {profile.marketCap == null ? (
+              '—'
+            ) : profile.marketCapCalculated ? (
+              crore(profile.marketCap)
+            ) : (
+              <Typography.Text type="secondary" title="Manual figure: no share count or price">
+                {crore(profile.marketCap)}
+              </Typography.Text>
+            )}
+          </Descriptions.Item>
+          <Descriptions.Item label="Industry">
+            {profile.industryPath.length ? (
+              profile.industryPath.map((n, i) => (
+                <span key={i}>
+                  {i > 0 && <span style={{ color: '#bbb' }}> › </span>}
+                  {i === profile.industryPath.length - 1 ? <strong>{n}</strong> : n}
+                </span>
+              ))
+            ) : (
+              <span style={{ color: '#cf1322' }}>No industry attached</span>
+            )}
+          </Descriptions.Item>
+        </Descriptions>
+      )}
+      <Tabs
+        className="company-tabs"
+        type="card"
+        items={[
+          { key: 'dashboard', label: 'Dashboard', children: dashboard },
+          { key: 'trading', label: 'Trading', children: trading },
+        ]}
+      />
+    </div>
   );
 }

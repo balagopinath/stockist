@@ -5,8 +5,9 @@ import { useAuth } from '../auth/AuthContext';
 import GridLayout, { WidthProvider } from 'react-grid-layout';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
-import StockHistory from '../settings/StockHistory';
+import StockHistory, { COMPANY_DIALOG_STYLES } from '../settings/StockHistory';
 import { marketCapCr } from '../settings/shareholding';
+import { COMPANY_LAYOUT_NAME, parseWidgets } from '../settings/widgetLayout';
 import {
   Button,
   Card,
@@ -891,18 +892,6 @@ const DEFAULT_WIDGETS = [
   { i: 'w3', type: 'allocation', x: 0, y: 3, w: 4, h: 5 },
 ];
 
-const parseWidgets = (w) => {
-  let v = w;
-  if (typeof v === 'string') {
-    try {
-      v = JSON.parse(v);
-    } catch {
-      v = null;
-    }
-  }
-  return Array.isArray(v) ? v : [];
-};
-
 export default function Dashboard() {
   const { isAdmin } = useAuth();
   const [dashboards, setDashboards] = useState([]); // [{ id, name, widgets }]
@@ -931,6 +920,7 @@ export default function Dashboard() {
       // dashboards (one or more per user)
       const recs = await listAll(client.models.DashboardLayout);
       let dashes = recs
+        .filter((r) => r.name !== COMPANY_LAYOUT_NAME) // the company dialog's layout
         .map((r) => ({ id: r.id, name: r.name || 'Dashboard', widgets: parseWidgets(r.widgets) }))
         .sort((a, b) => a.name.localeCompare(b.name));
       if (dashes.length === 0) {
@@ -1530,7 +1520,7 @@ export default function Dashboard() {
         footer={null}
         width="92vw"
         style={{ top: 24, maxWidth: 1400 }}
-        styles={{ body: { maxHeight: 'calc(100vh - 140px)', overflow: 'auto' } }}
+        styles={COMPANY_DIALOG_STYLES}
         destroyOnClose
       >
         {companyDialog && (

@@ -1,0 +1,36 @@
+/* Company dialog: fixed size; the header and tab bar stay put and only the
+   open tab's content scrolls. The min-height keeps a usable tab on short or
+   narrow screens, where the dialog body itself scrolls instead. */
+.company-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100%;
+}
+
+.company-dialog > .company-tabs {
+  flex: 1 1 0;
+  min-height: 260px;
+}
+
+.company-tabs > .ant-tabs-content-holder,
+.company-tabs > .ant-tabs-content-holder > .ant-tabs-content {
+  height: 100%;
+  min-height: 0;
+}
+
+.company-tabs > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane {
+  height: 100%;
+  overflow: auto;
+}
+
+/* Customize / Add widget / Done: stays reachable while the widgets scroll */
+.company-dashboard-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: 8px;
+  background: #fff;
+}

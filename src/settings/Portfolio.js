@@ -24,7 +24,7 @@ import {
 import HoldingsByDate from './HoldingsByDate';
 import ReconcileHoldings from './ReconcileHoldings';
 import LotRecovery from './LotRecovery';
-import StockHistory from './StockHistory';
+import StockHistory, { COMPANY_DIALOG_STYLES } from './StockHistory';
 
 const client = generateClient();
 
@@ -1066,7 +1066,7 @@ export default function Portfolio() {
         footer={null}
         width="92vw"
         style={{ top: 24, maxWidth: 1400 }}
-        styles={{ body: { maxHeight: 'calc(100vh - 140px)', overflow: 'auto' } }}
+        styles={COMPANY_DIALOG_STYLES}
         destroyOnClose
       >
         {historyRow && <StockHistory companyId={historyRow.companyId} onChange={load} />}

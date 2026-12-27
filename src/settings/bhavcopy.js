@@ -52,11 +52,14 @@ function better(a, b) {
   return (a.volume ?? 0) > (b.volume ?? 0);
 }
 
+const sum = (a, b) => (a == null && b == null ? null : (a ?? 0) + (b ?? 0));
+
 /**
  * @param files      { BSE?: parsed, NSE?: parsed } — same date
  * @param companies  company master
  * @returns {{ quotes, missing, skipped }}
- *   quotes  → one per company, with companyId, companyName and `exchange`
+ *   quotes  → one per company, with companyId, companyName and `exchange` (where
+ *             the prices come from); volume and tradedValue are BSE + NSE together
  *   missing → companies with no price in the loaded file(s)
  *   skipped → file rows whose ISIN isn't in the company master
  */
@@ -84,7 +87,13 @@ export function mergeBhav(files, companies) {
       }
     });
     Object.keys(own).forEach((id) => {
-      if (!chosen[id]) chosen[id] = own[id]; // BSE went first
+      const first = chosen[id];
+      if (!first) {
+        chosen[id] = own[id]; // BSE went first
+        return;
+      }
+      first.volume = sum(first.volume, own[id].volume);
+      first.tradedValue = sum(first.tradedValue, own[id].tradedValue);
     });
   });
 
