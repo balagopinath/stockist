@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { generateClient } from 'aws-amplify/data';
 import Papa from 'papaparse';
 import {
@@ -17,6 +17,7 @@ import {
   message,
 } from 'antd';
 import { parseBhavRows, mergeBhav, findIsinChanges } from './bhavcopy';
+import ImportMultiple from './ImportMultiple';
 
 const client = generateClient();
 
@@ -33,17 +34,68 @@ async function listAll(model) {
   return all;
 }
 
-// run async fn over items with limited concurrency
+// run async fn over items, `size` at a time; stops at the first error thrown
 async function inBatches(items, size, fn, onTick) {
+  let next = 0;
   let done = 0;
-  for (let i = 0; i < items.length; i += size) {
-    const slice = items.slice(i, i + size);
-    // eslint-disable-next-line no-await-in-loop
-    await Promise.all(slice.map((it) => fn(it)));
-    done += slice.length;
-    onTick?.(done);
+  let stopped = false;
+  const worker = async () => {
+    while (!stopped && next < items.length) {
+      const item = items[next];
+      next += 1;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await fn(item);
+      } catch (e) {
+        stopped = true;
+        throw e;
+      }
+      done += 1;
+      onTick?.(done);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+}
+
+// Try again after a short wait, for a dropped connection or a busy server.
+async function withRetry(fn, tries = 4) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      return await fn();
+    } catch (e) {
+      if (attempt >= tries) throw e;
+      // eslint-disable-next-line no-await-in-loop, no-loop-func
+      await new Promise((r) => { setTimeout(r, 500 * 2 ** (attempt - 1)); });
+    }
   }
 }
+
+// Amplify returns errors instead of throwing them
+const check = ({ errors, data }) => {
+  if (errors) throw new Error(errors.map((e) => e.message).join(', '));
+  return data;
+};
+
+// This many prices failing means the connection or server is down, not the data.
+const MAX_FAILED = 20;
+
+// Read one bhavcopy → { exchange, date, rows, fileName }
+const readBhavcopy = (file) =>
+  new Promise((resolve, reject) => {
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: ({ data }) => {
+        try {
+          resolve({ ...parseBhavRows(data, file.name), fileName: file.name });
+        } catch (e) {
+          reject(new Error(`${file.name}: ${e.message}`));
+        }
+      },
+      error: (e) => reject(new Error(`${file.name}: ${e.message}`)),
+    });
+  });
 
 export default function DailyPrices() {
   const [companies, setCompanies] = useState([]);
@@ -53,9 +105,12 @@ export default function DailyPrices() {
   const [files, setFiles] = useState({}); // { BSE?, NSE? } parsed bhavcopies, same date
   const [view, setView] = useState('BSE'); // preview: BSE | NSE | missing | isin
   const [codes, setCodes] = useState({}); // exchange → script code → companyId
+  const [codesLoading, setCodesLoading] = useState(true);
+  const [multipleOpen, setMultipleOpen] = useState(false);
   const [updatingIsin, setUpdatingIsin] = useState(false);
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState(0);
+  const currentDates = useRef(null); // companyId → date of its latest price
 
   async function load() {
     setLoading(true);
@@ -87,7 +142,7 @@ export default function DailyPrices() {
     }
   }
 
-  // Script codes, only for spotting changed ISINs — best-effort.
+  // Script codes: for spotting changed ISINs and matching older files — best-effort.
   async function loadCodes() {
     try {
       const [exchanges, scripts] = await Promise.all([
@@ -104,7 +159,9 @@ export default function DailyPrices() {
       });
       setCodes(m);
     } catch (e) {
-      message.warning(`Changed ISINs can't be detected: ${e.message}`);
+      message.warning(`Script codes couldn't be loaded, so changed ISINs can't be detected: ${e.message}`);
+    } finally {
+      setCodesLoading(false);
     }
   }
 
@@ -115,7 +172,10 @@ export default function DailyPrices() {
 
   const fileDate = files.BSE?.date || files.NSE?.date || null;
   const hasFiles = !!fileDate;
-  const { quotes, missing, skipped } = useMemo(() => mergeBhav(files, companies), [files, companies]);
+  const { quotes, missing, skipped } = useMemo(
+    () => mergeBhav(files, companies, codes),
+    [files, companies, codes]
+  );
   const isinChanges = useMemo(() => findIsinChanges(files, companies, codes), [files, companies, codes]);
   const fromBse = quotes.filter((r) => r.exchange === 'BSE');
   const fromNse = quotes.filter((r) => r.exchange === 'NSE');
@@ -124,25 +184,7 @@ export default function DailyPrices() {
   // for the date already loaded is added to it; a different date starts over.
   async function handleFiles(list) {
     try {
-      const parsed = await Promise.all(
-        list.map(
-          (file) =>
-            new Promise((resolve, reject) => {
-              Papa.parse(file, {
-                header: true,
-                skipEmptyLines: true,
-                complete: ({ data }) => {
-                  try {
-                    resolve({ ...parseBhavRows(data), fileName: file.name });
-                  } catch (e) {
-                    reject(new Error(`${file.name}: ${e.message}`));
-                  }
-                },
-                error: (e) => reject(new Error(`${file.name}: ${e.message}`)),
-              });
-            })
-        )
-      );
+      const parsed = await Promise.all(list.map(readBhavcopy));
       if (new Set(parsed.map((p) => p.date)).size > 1) {
         throw new Error('the files are for different dates — choose one day at a time');
       }
@@ -181,91 +223,147 @@ export default function DailyPrices() {
     else message.success(`Updated ${changes.length} ISIN(s).`);
   }
 
-  async function runImport() {
-    if (quotes.length === 0) return message.info('No matching companies in file.');
-    setImporting(true);
+  // Save one day's merged quotes → { imported, kept, failed }. The day is only
+  // logged as imported when every price was saved; saving a day again is safe.
+  // keepDates: reuse the "latest price" dates read for the previous day.
+  async function saveDay(date, quotes, skipped, { keepDates = false } = {}) {
     setProgress(0);
 
     // existing current quotes → decide create vs update + newer-date rule
-    const existingCurrent = {};
-    (await listAll(client.models.CurrentQuote)).forEach((q) => {
-      existingCurrent[q.companyId] = q.asOfDate;
-    });
+    if (!keepDates || !currentDates.current) {
+      const current = await withRetry(() => listAll(client.models.CurrentQuote));
+      currentDates.current = Object.fromEntries(current.map((q) => [q.companyId, q.asOfDate]));
+    }
+    const existingCurrent = currentDates.current;
+
+    // DailyQuote: upsert by (companyId, date) → false if an existing price was kept
+    async function saveDaily(r) {
+      const dq = {
+        companyId: r.companyId,
+        date: r.date,
+        open: r.open,
+        high: r.high,
+        low: r.low,
+        close: r.close,
+        ltp: r.ltp,
+        prevClose: r.prevClose,
+        volume: r.volume,
+        tradedValue: r.tradedValue,
+      };
+      const res = await client.models.DailyQuote.create(dq);
+      if (!res.errors) return true;
+      if (r.exchange === 'NSE') {
+        // NSE only fills gaps: never replace a price already saved for the day
+        const existing = await client.models.DailyQuote.get({ companyId: r.companyId, date: r.date });
+        if (existing.data) return false;
+        check(res);
+      }
+      check(await client.models.DailyQuote.update(dq));
+      return true;
+    }
+
+    // CurrentQuote: only refresh if this file's date is newer (or equal)
+    async function saveCurrent(r) {
+      const prevAsOf = existingCurrent[r.companyId];
+      if (prevAsOf && prevAsOf > r.date) return; // stale file, keep newer
+      const cq = {
+        companyId: r.companyId,
+        asOfDate: r.date,
+        ltp: r.ltp,
+        close: r.close,
+        prevClose: r.prevClose,
+        volume: r.volume,
+      };
+      const res = prevAsOf
+        ? await client.models.CurrentQuote.update(cq)
+        : await client.models.CurrentQuote.create(cq);
+      if (res.errors) check(await client.models.CurrentQuote.update(cq));
+      existingCurrent[r.companyId] = r.date;
+    }
 
     let failed = 0;
     let kept = 0; // NSE rows where the day already had a price
+    let shown = 0;
     await inBatches(
       quotes,
-      25,
+      40,
       async (r) => {
-        // DailyQuote: upsert by (companyId, date)
-        const dq = {
-          companyId: r.companyId,
-          date: r.date,
-          open: r.open,
-          high: r.high,
-          low: r.low,
-          close: r.close,
-          ltp: r.ltp,
-          prevClose: r.prevClose,
-          volume: r.volume,
-          tradedValue: r.tradedValue,
-        };
-        let res = await client.models.DailyQuote.create(dq);
-        if (res.errors && r.exchange === 'NSE') {
-          // NSE only fills gaps: never replace a price already saved for the day
-          const { data: existing } = await client.models.DailyQuote.get({
-            companyId: r.companyId,
-            date: r.date,
-          });
-          if (existing) {
-            kept += 1;
-            return;
-          }
-        } else if (res.errors) {
-          res = await client.models.DailyQuote.update(dq);
-        }
-        if (res.errors) {
+        try {
+          if (await withRetry(() => saveDaily(r))) await withRetry(() => saveCurrent(r));
+          else kept += 1;
+        } catch (e) {
           failed += 1;
-          return;
+          if (failed >= MAX_FAILED) throw new Error(`prices can't be saved: ${e.message || 'no connection'}`);
         }
-
-        // CurrentQuote: only refresh if this file's date is newer (or equal)
-        const prevAsOf = existingCurrent[r.companyId];
-        if (prevAsOf && prevAsOf > r.date) return; // stale file, keep newer
-        const cq = {
-          companyId: r.companyId,
-          asOfDate: r.date,
-          ltp: r.ltp,
-          close: r.close,
-          prevClose: r.prevClose,
-          volume: r.volume,
-        };
-        let cres = prevAsOf
-          ? await client.models.CurrentQuote.update(cq)
-          : await client.models.CurrentQuote.create(cq);
-        if (cres.errors) await client.models.CurrentQuote.update(cq);
       },
-      (done) => setProgress(Math.round((done / quotes.length) * 100))
+      (done) => {
+        const percent = Math.round((done / quotes.length) * 100);
+        if (percent !== shown) {
+          shown = percent;
+          setProgress(percent);
+        }
+      }
     );
 
-    // log this upload
-    try {
-      await client.models.PriceUpload.create({
-        date: fileDate,
-        quotes: quotes.length - failed - kept,
-        skipped,
-      });
-    } catch {
-      // non-fatal
+    const imported = quotes.length - failed - kept;
+    if (failed === 0) {
+      try {
+        await withRetry(async () => check(await client.models.PriceUpload.create({ date, quotes: imported, skipped })));
+      } catch {
+        // non-fatal: the prices are saved, the day just isn't in the history
+      }
     }
+    return { imported, kept, failed };
+  }
 
-    setImporting(false);
-    setFiles({});
-    const keptText = kept ? ` ${kept} already had a price for the day and were kept.` : '';
-    if (failed) message.warning(`Imported with ${failed} failures.${keptText}`);
-    else message.success(`Imported ${quotes.length - kept} quotes for ${fileDate}.${keptText}`);
-    load();
+  async function runImport() {
+    if (quotes.length === 0) return message.info('No matching companies in file.');
+    setImporting(true);
+    try {
+      const { imported, kept, failed } = await saveDay(fileDate, quotes, skipped);
+      setFiles({});
+      const keptText = kept ? ` ${kept} already had a price for the day and were kept.` : '';
+      if (failed) message.warning(`Imported with ${failed} failures — import this day again.${keptText}`);
+      else message.success(`Imported ${imported} quotes for ${fileDate}.${keptText}`);
+      load();
+    } catch (e) {
+      message.error(`Import stopped: ${e.message}`);
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  // Import Multiple, step 1: read one day's files and work out what would be
+  // saved. Saves nothing.
+  async function prepareDay(day) {
+    const picked = {};
+    for (const exchange of ['BSE', 'NSE'].filter((x) => day[x])) {
+      // eslint-disable-next-line no-await-in-loop
+      const parsed = await readBhavcopy(day[exchange]);
+      if (parsed.exchange !== exchange) throw new Error(`${parsed.fileName} is not a ${exchange} file`);
+      if (parsed.date !== day.date) throw new Error(`${exchange} file ${parsed.fileName} has prices for ${parsed.date}`);
+      picked[exchange] = parsed;
+    }
+    const merged = mergeBhav(picked, companies, codes);
+    if (merged.quotes.length === 0) throw new Error('No matching companies in the files');
+    return {
+      ...merged,
+      fileRows: { BSE: picked.BSE?.rows.length, NSE: picked.NSE?.rows.length },
+      isinChanged: findIsinChanges(picked, companies, codes).length,
+    };
+  }
+
+  // Step 2, once confirmed: the standard save.
+  // `part` = one day of an "Import all" run: the page is refreshed at its end.
+  async function importDay(date, prepared, { first = true, part = false } = {}) {
+    setImporting(true);
+    try {
+      const result = await saveDay(date, prepared.quotes, prepared.skipped, { keepDates: !first });
+      if (!part) load();
+      return result;
+    } finally {
+      setImporting(false);
+    }
   }
 
   const previewColumns = [
@@ -345,7 +443,23 @@ export default function DailyPrices() {
         >
           Import {quotes.length || ''}
         </Button>
+        <Button disabled={importing} onClick={() => setMultipleOpen(true)}>
+          Import Multiple
+        </Button>
       </div>
+
+      <ImportMultiple
+        open={multipleOpen}
+        onClose={() => setMultipleOpen(false)}
+        uploads={uploads}
+        ready={!loading && !codesLoading}
+        importing={importing}
+        progress={progress}
+        columns={previewColumns}
+        onPrepare={prepareDay}
+        onImport={importDay}
+        onFinished={load}
+      />
 
       {hasFiles && (
         <Alert
