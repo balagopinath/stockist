@@ -554,7 +554,15 @@ export default function DailyPrices() {
         dataSource={uploads}
         pagination={{ pageSize: 15, hideOnSinglePage: true }}
         columns={[
-          { title: 'Price date', dataIndex: 'date', width: 140 },
+          {
+            title: 'Price date',
+            dataIndex: 'date',
+            width: 140,
+            // same date twice: the newer upload stays first (order of `uploads`)
+            sorter: (a, b) => String(a.date || '').localeCompare(String(b.date || '')),
+            defaultSortOrder: 'descend',
+            sortDirections: ['descend', 'ascend', 'descend'], // never unsorted
+          },
           {
             title: 'Quotes',
             dataIndex: 'quotes',
