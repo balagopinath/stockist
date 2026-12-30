@@ -17,6 +17,7 @@ import {
   Row,
   Col,
 } from 'antd';
+import { isBrokerItem } from '../fundEntry';
 
 const client = generateClient();
 
@@ -134,6 +135,7 @@ export default function CapitalTracker() {
     const m = {};
     funds.forEach((f) => {
       if (f.type !== 'DEPOSIT' && f.type !== 'WITHDRAWAL') return;
+      if (isBrokerItem(f)) return; // broker charges and settlements aren't capital
       const mo = (f.date || '').slice(0, 7);
       if (!mo) return;
       const g = (m[mo] = m[mo] || { deposit: 0, withdrawal: 0 });
@@ -425,7 +427,8 @@ export default function CapitalTracker() {
 
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             Closing = Opening × (1 + {ratePct}%) + Deposited − Withdrawn. Deposits and
-            withdrawals are read from the Funds page. Trading P&L is pulled from your
+            withdrawals are read from the Funds page, except those marked as broker
+            items. Trading P&L is pulled from your
             daily trades (net of charges) for reference — it doesn't change the capital
             directly.
           </Typography.Text>

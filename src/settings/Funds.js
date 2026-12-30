@@ -17,6 +17,8 @@ import {
   Tag,
   message,
 } from 'antd';
+import TradingCalcDialog from './TradingCalcDialog';
+import { isBrokerItem, markedNote, noteOf } from '../fundEntry';
 
 const client = generateClient();
 
@@ -40,10 +42,12 @@ export default function Funds() {
   const [entries, setEntries] = useState([]);
   const [holdingsValue, setHoldingsValue] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [viewEntry, setViewEntry] = useState(null); // TRADING entry being explained
 
   // add-entry dialog
   const [addOpen, setAddOpen] = useState(false);
-  const [kind, setKind] = useState('DEPOSIT');
+  const [kind, setKind] = useState('DEPOSIT'); // DEPOSIT | WITHDRAWAL | BROKER
+  const [brokerType, setBrokerType] = useState('WITHDRAWAL'); // for BROKER: out or in
   const [amount, setAmount] = useState(null);
   const [date, setDate] = useState(dayjs());
   const [note, setNote] = useState('');
@@ -99,21 +103,24 @@ export default function Funds() {
     let deposit = 0;
     let withdrawal = 0;
     let trading = 0;
+    let broker = 0;
     entries.forEach((e) => {
-      if (e.type === 'OPENING') opening += e.amount;
+      if (isBrokerItem(e)) broker += e.amount;
+      else if (e.type === 'OPENING') opening += e.amount;
       else if (e.type === 'DEPOSIT') deposit += e.amount;
       else if (e.type === 'WITHDRAWAL') withdrawal += e.amount;
       else if (e.type === 'TRADING') trading += e.amount;
     });
     const netCapital = opening + deposit + withdrawal; // withdrawal stored negative
-    const cash = opening + deposit + withdrawal + trading;
+    const cash = opening + deposit + withdrawal + trading + broker;
     const totalValue = cash + holdingsValue;
     const returnPct = netCapital > 0 ? ((totalValue - netCapital) / netCapital) * 100 : null;
-    return { opening, deposit, withdrawal, trading, netCapital, cash, totalValue, returnPct };
+    return { opening, deposit, withdrawal, trading, broker, netCapital, cash, totalValue, returnPct };
   }, [entries, holdingsValue]);
 
   function openAdd() {
     setKind('DEPOSIT');
+    setBrokerType('WITHDRAWAL');
     setAmount(null);
     setDate(dayjs());
     setNote('');
@@ -125,13 +132,15 @@ export default function Funds() {
     setSaving(true);
     try {
       // withdrawal is a deduction → store negative
-      const signed = kind === 'WITHDRAWAL' ? -amount : amount;
-      await client.models.FundEntry.create({
+      const type = kind === 'BROKER' ? brokerType : kind;
+      const signed = type === 'WITHDRAWAL' ? -amount : amount;
+      const { errors } = await client.models.FundEntry.create({
         date: date ? date.format('YYYY-MM-DD') : null,
-        type: kind,
+        type,
         amount: signed,
-        note: note.trim() || null,
+        note: markedNote(note, kind === 'BROKER'),
       });
+      if (errors) throw new Error(errors.map((e) => e.message).join(', '));
       message.success('Saved');
       setAddOpen(false);
       load();
@@ -139,6 +148,21 @@ export default function Funds() {
       message.error(`Failed: ${e.message}`);
     } finally {
       setSaving(false);
+    }
+  }
+
+  // Broker item ↔ the user's own money. Only the note changes.
+  async function setBroker(entry, broker) {
+    try {
+      const { errors } = await client.models.FundEntry.update({
+        id: entry.id,
+        note: markedNote(noteOf(entry), broker),
+      });
+      if (errors) throw new Error(errors.map((e) => e.message).join(', '));
+      message.success(broker ? 'Marked as a broker item' : 'Marked as your own money');
+      load();
+    } catch (e) {
+      message.error(`Failed: ${e.message}`);
     }
   }
 
@@ -185,10 +209,23 @@ export default function Funds() {
     }
   }
 
-  const rows = useMemo(
-    () => [...entries].sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))),
-    [entries]
-  );
+  // Newest first, each with the cash balance after it. Within a day the opening
+  // balance counts first, then the order the entries were added.
+  const rows = useMemo(() => {
+    let balance = 0;
+    return [...entries]
+      .sort(
+        (a, b) =>
+          String(a.date || '').localeCompare(String(b.date || '')) ||
+          (b.type === 'OPENING') - (a.type === 'OPENING') ||
+          String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      )
+      .map((e) => {
+        balance += e.amount;
+        return { ...e, balance: Math.round(balance * 100) / 100 || 0 }; // no "-0"
+      })
+      .reverse();
+  }, [entries]);
 
   const typeTag = (t) => {
     const map = { DEPOSIT: 'green', WITHDRAWAL: 'red', TRADING: 'blue' };
@@ -197,7 +234,12 @@ export default function Funds() {
 
   const columns = [
     { title: 'Date', dataIndex: 'date', width: 130 },
-    { title: 'Type', dataIndex: 'type', width: 130, render: typeTag },
+    { title: 'Type', dataIndex: 'type', width: 180, render: (t, r) => (
+      <>
+        {typeTag(t)}
+        {isBrokerItem(r) && <Tag color="gold">BROKER</Tag>}
+      </>
+    ) },
     {
       title: 'Amount',
       dataIndex: 'amount',
@@ -206,17 +248,48 @@ export default function Funds() {
         <span style={{ color: v >= 0 ? '#3f8600' : '#cf1322' }}>{money(v)}</span>
       ),
     },
-    { title: 'Note', dataIndex: 'note', render: (v) => v || '—' },
+    {
+      title: 'Running total',
+      dataIndex: 'balance',
+      align: 'right',
+      render: (v) => <span style={{ color: v < 0 ? '#cf1322' : undefined }}>{money(v)}</span>,
+    },
+    { title: 'Note', dataIndex: 'note', render: (_, r) => noteOf(r) || '—' },
     {
       title: '',
       key: 'actions',
-      width: 80,
+      width: 260,
+      align: 'right',
       render: (_, r) => (
-        <Popconfirm title="Delete this entry?" onConfirm={() => remove(r.id)} okText="Delete">
-          <Button size="small" danger type="text">
-            Delete
-          </Button>
-        </Popconfirm>
+        <Space size={0}>
+          {r.type === 'TRADING' && (
+            <Button size="small" type="link" onClick={() => setViewEntry(r)}>
+              View
+            </Button>
+          )}
+          {(r.type === 'DEPOSIT' || r.type === 'WITHDRAWAL') && (
+            <Popconfirm
+              title={isBrokerItem(r) ? 'Mark as your own money?' : 'Mark as a broker item?'}
+              description={
+                isBrokerItem(r)
+                  ? 'It will count as a deposit or withdrawal in the Capital Tracker.'
+                  : 'It stays in your cash balance, but no longer counts in the Capital Tracker.'
+              }
+              styles={{ body: { maxWidth: 320 } }}
+              okText="Mark"
+              onConfirm={() => setBroker(r, !isBrokerItem(r))}
+            >
+              <Button size="small" type="link">
+                {isBrokerItem(r) ? 'Mark as own money' : 'Mark as broker item'}
+              </Button>
+            </Popconfirm>
+          )}
+          <Popconfirm title="Delete this entry?" onConfirm={() => remove(r.id)} okText="Delete">
+            <Button size="small" danger type="text">
+              Delete
+            </Button>
+          </Popconfirm>
+        </Space>
       ),
     },
   ];
@@ -239,6 +312,10 @@ export default function Funds() {
           <Statistic title="Net deposited" value={money(totals.netCapital)} />
           <Statistic title="Trading net" value={money(totals.trading)}
             valueStyle={{ color: totals.trading >= 0 ? '#3f8600' : '#cf1322' }} />
+          {totals.broker !== 0 && (
+            <Statistic title="Broker items" value={money(totals.broker)}
+              valueStyle={{ color: totals.broker >= 0 ? '#3f8600' : '#cf1322' }} />
+          )}
           <Statistic title="Cash balance" value={money(totals.cash)} />
           <Statistic title="Holdings value" value={money(holdingsValue)} />
           <Statistic title="Total account value" value={money(totals.totalValue)} />
@@ -268,6 +345,8 @@ export default function Funds() {
         locale={{ emptyText: 'No fund entries yet.' }}
       />
 
+      <TradingCalcDialog entry={viewEntry} onClose={() => setViewEntry(null)} />
+
       <Modal
         title="Fund entry"
         open={addOpen}
@@ -285,8 +364,26 @@ export default function Funds() {
             options={[
               { label: 'Deposit', value: 'DEPOSIT' },
               { label: 'Withdrawal', value: 'WITHDRAWAL' },
+              { label: 'Broker item', value: 'BROKER' },
             ]}
           />
+          {kind === 'BROKER' && (
+            <>
+              <Typography.Text type="secondary">
+                A charge or settlement by your broker, such as AMC or an auction. It
+                changes your cash balance but not the Capital Tracker.
+              </Typography.Text>
+              <Segmented
+                block
+                value={brokerType}
+                onChange={setBrokerType}
+                options={[
+                  { label: 'Charged to me', value: 'WITHDRAWAL' },
+                  { label: 'Credited to me', value: 'DEPOSIT' },
+                ]}
+              />
+            </>
+          )}
           <InputNumber
             style={{ width: '100%' }}
             min={0}
