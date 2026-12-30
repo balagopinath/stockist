@@ -22,6 +22,7 @@ import {
 } from 'antd';
 import { classifyTradebook } from '../tradebook';
 import { computeCharges } from '../charges';
+import { entriesOfImport } from '../tradingCash';
 import ImportWizard from './ImportWizard';
 import ImportSaver from './ImportSaver';
 
@@ -1444,7 +1445,7 @@ export default function DailyTrades() {
       const closedByThis = recSwings.filter(
         (s) => s.closeTradeDetailId && detIds.has(s.closeTradeDetailId)
       );
-      const [fund, recEnt, allFifo] = await Promise.all([
+      const [dayFunds, dayRecoveries, sameDay, allFifo] = await Promise.all([
         client.models.FundEntry
           ? listAll(client.models.FundEntry, {
               and: [{ date: { eq: book.tradeDate } }, { type: { eq: 'TRADING' } }],
@@ -1453,8 +1454,22 @@ export default function DailyTrades() {
         client.models.RecoveryEntry
           ? listAll(client.models.RecoveryEntry, { incurredOn: { eq: book.tradeDate } })
           : [],
+        listAll(client.models.TradeBook, { tradeDate: { eq: book.tradeDate } }),
         client.models.HoldingFIFO ? listAll(client.models.HoldingFIFO) : [],
       ]);
+
+      // the day may have another import, whose entries must stay
+      const {
+        funds: fund,
+        recoveries: recEnt,
+        unmatched,
+      } = entriesOfImport({
+        book,
+        details: dets,
+        hasOthers: sameDay.some((b) => b.id !== book.id),
+        funds: dayFunds,
+        recoveries: dayRecoveries,
+      });
 
       // build the reversal plan
       const lotDeltas = {}; // lotId -> net qty to add back
@@ -1579,6 +1594,7 @@ export default function DailyTrades() {
         fund: fund.length,
         fundAmount: fund.reduce((s, f) => s + (f.amount || 0), 0),
         recEntries: recEnt.length,
+        unmatched,
         fifoDeleted: fifoDeleteIds.length,
         fifoRestored,
         detailRows,
@@ -2237,6 +2253,14 @@ export default function DailyTrades() {
               This will permanently reverse the import for{' '}
               <strong>{rollback.book.tradeDate}</strong>. Review the impact:
             </Typography.Text>
+            {rollback.impact.unmatched && (
+              <Alert
+                type="warning"
+                showIcon
+                message="Some Funds or Loss Recovery entries for this day will be kept"
+                description="The day has another import, and no entry matches this one's amount. Check the Funds and Loss Recovery pages afterwards."
+              />
+            )}
             <Descriptions size="small" column={1} bordered>
               <Descriptions.Item label="Trade details deleted">
                 {rollback.impact.details} ({rollback.impact.buys} buys, {rollback.impact.sells}{' '}
