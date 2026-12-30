@@ -25,12 +25,12 @@ const client = generateClient();
 const money = (v) =>
   v == null ? '—' : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
-async function listAll(model, filter) {
+async function listAll(model) {
   let all = [];
   let nextToken = null;
   do {
     const { data, nextToken: nt, errors } =
-      await model.list({ limit: 1000, nextToken, ...(filter ? { filter } : {}) });
+      await model.list({ limit: 1000, nextToken });
     if (errors) throw new Error(errors.map((e) => e.message).join(', '));
     all = all.concat(data);
     nextToken = nt;
@@ -40,7 +40,6 @@ async function listAll(model, filter) {
 
 export default function Funds() {
   const [entries, setEntries] = useState([]);
-  const [holdingsValue, setHoldingsValue] = useState(0);
   const [loading, setLoading] = useState(true);
   const [viewEntry, setViewEntry] = useState(null); // TRADING entry being explained
 
@@ -66,22 +65,7 @@ export default function Funds() {
         message.error('Funds model not deployed yet. Run "npm run sandbox:once".');
         return;
       }
-      const active = { soldOut: { ne: true } };
-      const [fe, lots, quotes] = await Promise.all([
-        listAll(client.models.FundEntry),
-        listAll(client.models.HoldingFIFO, active),
-        client.models.CurrentQuote ? listAll(client.models.CurrentQuote) : [],
-      ]);
-      setEntries(fe);
-      // holdings market value (balance qty × current price)
-      const priceByCompany = {};
-      quotes.forEach((q) => (priceByCompany[q.companyId] = q.close ?? q.ltp ?? null));
-      const mv = lots.reduce((s, l) => {
-        const bal = l.balanceQty ?? l.quantity;
-        const p = priceByCompany[l.companyId];
-        return s + (p != null ? bal * p : 0);
-      }, 0);
-      setHoldingsValue(mv);
+      setEntries(await listAll(client.models.FundEntry));
     } catch (e) {
       message.error(`Failed to load: ${e.message}`);
     } finally {
@@ -113,10 +97,8 @@ export default function Funds() {
     });
     const netCapital = opening + deposit + withdrawal; // withdrawal stored negative
     const cash = opening + deposit + withdrawal + trading + broker;
-    const totalValue = cash + holdingsValue;
-    const returnPct = netCapital > 0 ? ((totalValue - netCapital) / netCapital) * 100 : null;
-    return { opening, deposit, withdrawal, trading, broker, netCapital, cash, totalValue, returnPct };
-  }, [entries, holdingsValue]);
+    return { opening, deposit, withdrawal, trading, broker, netCapital, cash };
+  }, [entries]);
 
   function openAdd() {
     setKind('DEPOSIT');
@@ -301,8 +283,7 @@ export default function Funds() {
           Funds
         </Typography.Title>
         <Typography.Text type="secondary">
-          Cash ledger — deposits, withdrawals, and net trading cash — plus your
-          total account value.
+          Cash ledger — deposits, withdrawals, net trading cash and broker items.
         </Typography.Text>
       </div>
 
@@ -316,14 +297,26 @@ export default function Funds() {
             <Statistic title="Broker items" value={money(totals.broker)}
               valueStyle={{ color: totals.broker >= 0 ? '#3f8600' : '#cf1322' }} />
           )}
-          <Statistic title="Cash balance" value={money(totals.cash)} />
-          <Statistic title="Holdings value" value={money(holdingsValue)} />
-          <Statistic title="Total account value" value={money(totals.totalValue)} />
-          <Statistic
-            title="Return"
-            value={totals.returnPct == null ? '—' : `${totals.returnPct.toFixed(2)}%`}
-            valueStyle={{ color: (totals.returnPct ?? 0) >= 0 ? '#3f8600' : '#cf1322' }}
-          />
+          {/* the figure to compare with the broker's ledger */}
+          <div
+            style={{
+              padding: '8px 16px',
+              borderRadius: 8,
+              border: '2px solid #1677ff',
+              background: '#e6f4ff',
+            }}
+          >
+            <Statistic
+              title={<strong>Cash balance</strong>}
+              value={money(totals.cash)}
+              valueStyle={{ fontWeight: 700, color: totals.cash < 0 ? '#cf1322' : '#0958d9' }}
+            />
+            {rows.length > 0 && (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                After the latest entry, {dayjs(rows[0].date).format('DD MMM YYYY')}
+              </Typography.Text>
+            )}
+          </div>
         </Space>
       </Card>
 
