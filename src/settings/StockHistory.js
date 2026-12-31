@@ -154,6 +154,19 @@ function TradeAllocations({ detailId, lotById, swings = [] }) {
   );
 }
 
+const OPENING = 'opening';
+
+// The row for shares held before the first recorded trade: lots that no imported
+// buy opened. Undated, so it sorts below the trades. Null when there are none.
+function openingRow(specLots, openedLotIds) {
+  if (!openedLotIds) return null;
+  const lots = specLots.filter((l) => !openedLotIds.has(l.id));
+  const qty = lots.reduce((s, l) => s + (l.quantity || 0), 0);
+  if (qty <= 0) return null;
+  const cost = lots.reduce((s, l) => s + (l.quantity || 0) * (l.avgPrice || 0), 0);
+  return { key: OPENING, date: '', qty, price: cost / qty, lots };
+}
+
 /**
  * Company dialog: company details, then two tabs. Dashboard = widgets the
  * user picks and arranges. Trading = holding totals plus every trade over time (buys,
@@ -168,6 +181,7 @@ export default function StockHistory({ companyId, onChange }) {
   const [specLots, setSpecLots] = useState([]);
   const [fifoLots, setFifoLots] = useState([]);
   const [swings, setSwings] = useState([]);
+  const [openedLotIds, setOpenedLotIds] = useState(null); // lots created by an imported buy
   const [lotFilter, setLotFilter] = useState('ALL'); // ALL | ACTIVE | SOLD
   const [refresh, setRefresh] = useState(0);
   const [pending, setPending] = useState({}); // { lotId: { model, action } } action: RESET | SOLD
@@ -220,7 +234,7 @@ export default function StockHistory({ companyId, onChange }) {
       setLoading(true);
       try {
         const f = { companyId: { eq: companyId } };
-        const [details, books, sw, spec, fifo, coRes, industries, recEnt, quoteRes, scripts, exchanges] = await Promise.all([
+        const [details, books, sw, spec, fifo, coRes, industries, recEnt, quoteRes, scripts, exchanges, opened] = await Promise.all([
           client.models.TradeDetail ? listAll(client.models.TradeDetail, f) : [],
           client.models.TradeBook ? listAll(client.models.TradeBook) : [],
           client.models.RecoverySwing ? listAll(client.models.RecoverySwing, f) : [],
@@ -234,8 +248,12 @@ export default function StockHistory({ companyId, onChange }) {
             : null,
           client.models.Script ? listAll(client.models.Script, f).catch(() => []) : [],
           client.models.Exchange ? listAll(client.models.Exchange).catch(() => []) : [],
+          client.models.TradeLotAllocation
+            ? listAll(client.models.TradeLotAllocation, { kind: { eq: 'OPEN' } }).catch(() => null)
+            : null,
         ]);
         if (!active) return;
+        setOpenedLotIds(opened && new Set(opened.map((a) => a.specificLotId)));
         // company profile + industry hierarchy path (root → basic industry)
         const co = coRes?.data;
         if (co) {
@@ -343,6 +361,7 @@ export default function StockHistory({ companyId, onChange }) {
   const shownFifo = fifoLots.filter(passesFilter);
   const shownSpec = specLots.filter(passesFilter);
 
+  const opening = openingRow(specLots, openedLotIds);
   const lotById = Object.fromEntries(specLots.map((l) => [l.id, l]));
   // swings grouped by the sell TradeDetail that opened them
   const swingsByDetail = {};
@@ -421,6 +440,7 @@ export default function StockHistory({ companyId, onChange }) {
   ];
 
   const typeTag = (r) => {
+    if (r.key === OPENING) return <Tag>Opening balance</Tag>;
     if (r.tradeType === 'INTRADAY') return <Tag color="blue">Intraday</Tag>;
     return r.side === 'BUY' ? <Tag color="geekblue">Buy</Tag> : <Tag color="gold">Sell</Tag>;
   };
@@ -469,30 +489,45 @@ export default function StockHistory({ companyId, onChange }) {
               <>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   Click a trade to see the lots it opened or reduced.
+                  {opening && ' Opening balance = shares you held before the first trade here.'}
                 </Typography.Text>
                 <Table
                   rowKey="key"
                   size="small"
                   loading={loading}
                   style={{ marginTop: 8 }}
-                  dataSource={timeline}
+                  dataSource={opening ? [...timeline, opening] : timeline}
                   pagination={{ pageSize: 12, hideOnSinglePage: true }}
                   locale={{ emptyText: 'No delivery trades for this stock.' }}
                   expandable={{
-                    expandedRowRender: (r) => (
-                      <TradeAllocations
-                        detailId={r.key}
-                        lotById={lotById}
-                        swings={swingsByDetail[r.key] || []}
-                      />
-                    ),
+                    expandedRowRender: (r) =>
+                      r.key === OPENING ? (
+                        <Table
+                          rowKey="id"
+                          size="small"
+                          pagination={false}
+                          dataSource={r.lots}
+                          columns={[
+                            { title: 'Lot buy date', dataIndex: 'buyDate' },
+                            { title: 'Lot buy ₹', dataIndex: 'avgPrice', align: 'right', render: money },
+                            { title: 'Qty', dataIndex: 'quantity', align: 'right' },
+                          ]}
+                        />
+                      ) : (
+                        <TradeAllocations
+                          detailId={r.key}
+                          lotById={lotById}
+                          swings={swingsByDetail[r.key] || []}
+                        />
+                      ),
                   }}
                   columns={[
-                    { title: 'Date', dataIndex: 'date', width: 120, defaultSortOrder: 'descend',
+                    { title: 'Date', dataIndex: 'date', width: 120, defaultSortOrder: 'descend', render: (v) => v || '—',
                       sorter: (a, b) => String(a.date).localeCompare(String(b.date)) },
-                    { title: 'Action', key: 'type', width: 110, render: (_, r) => typeTag(r) },
+                    { title: 'Action', key: 'type', width: 140, render: (_, r) => typeTag(r) },
                     { title: 'Qty', dataIndex: 'qty', align: 'right', render: (v) => v?.toLocaleString('en-IN') },
-                    { title: 'Price', dataIndex: 'price', align: 'right', render: (v) => (v == null ? '—' : money(v)) },
+                    { title: 'Price', dataIndex: 'price', align: 'right',
+                      render: (v, r) => (v == null ? '—' : `${r.key === OPENING ? 'avg ' : ''}${money(v)}`) },
                     { title: 'Realized P&L', dataIndex: 'pnl', align: 'right', render: pnlSpan },
                   ]}
                 />
