@@ -7,6 +7,7 @@ import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import StockHistory, { COMPANY_DIALOG_STYLES } from '../settings/StockHistory';
 import { marketCapCr } from '../settings/shareholding';
+import { profitBuyBacks, soldAtProfit } from '../soldAtProfit';
 import { COMPANY_LAYOUT_NAME, parseWidgets } from '../settings/widgetLayout';
 import {
   Button,
@@ -125,23 +126,11 @@ function OverBenchmarkWidget({ data, reload }) {
   );
 }
 
-// Buy-back opportunities with a Profitable / All filter (needs local state).
+// Recovery buy-backs: shares sold below cost and still open, where the current price
+// is below the avg sold price (P/L % > 0).
 function BuyBackWidget({ data: d, ctx }) {
-  // 'profitable' = current price below your avg sold price (P/L % > 0).
-  // Remembered across reloads.
-  const [show, setShow] = useState(
-    () => localStorage.getItem('stockist.buyback.show') || 'all'
-  );
-  const changeShow = (v) => {
-    setShow(v);
-    localStorage.setItem('stockist.buyback.show', v);
-  };
-  const allOps = d.buyBackOps || [];
-  const profitableCount = allOps.filter((r) => r.plPct != null && r.plPct > 0).length;
-  const ops =
-    show === 'profitable' ? allOps.filter((r) => r.plPct != null && r.plPct > 0) : allOps;
+  const ops = (d.buyBackOps || []).filter((r) => r.plPct != null && r.plPct > 0);
   const totalCost = ops.reduce((s, r) => s + (r.cost || 0), 0);
-  const missing = ops.filter((r) => r.cost == null).length;
   return (
     <div>
       <div
@@ -154,24 +143,9 @@ function BuyBackWidget({ data: d, ctx }) {
           fontSize: 13,
         }}
       >
-        <Segmented
-          size="small"
-          value={show}
-          onChange={changeShow}
-          options={[
-            { label: `Profitable (${profitableCount})`, value: 'profitable' },
-            { label: `All (${allOps.length})`, value: 'all' },
-          ]}
-        />
         <span>
           <span style={{ color: '#888' }}>Capital to buy back {ops.length}: </span>
           <strong style={{ color: '#1677ff' }}>{money(totalCost)}</strong>
-          {missing > 0 && (
-            <span style={{ color: '#888' }}>
-              {' '}
-              ({missing} without a live price — not included)
-            </span>
-          )}
         </span>
       </div>
       <Table
@@ -180,10 +154,7 @@ function BuyBackWidget({ data: d, ctx }) {
     dataSource={ops}
     pagination={{ pageSize: 6, hideOnSinglePage: true }}
     locale={{
-      emptyText:
-        show === 'profitable' && allOps.length
-          ? 'No profitable buy-backs right now (no price below your avg sold).'
-          : 'Nothing below benchmark.',
+      emptyText: 'No profitable buy-backs right now (no price below your avg sold).',
     }}
     columns={[
       {
@@ -251,6 +222,114 @@ function BuyBackWidget({ data: d, ctx }) {
         render: (v) => (v == null ? '—' : money(v)),
       },
     ]}
+      />
+    </div>
+  );
+}
+
+// Shares sold at a profit, not bought back, and now well below the sold price — for
+// companies under their benchmark quantity.
+const MIN_DROP_KEY = 'stockist.buyback.minDrop';
+function ProfitBuyBackWidget({ data: d, ctx }) {
+  const [sales, setSales] = useState(null);
+  const [failed, setFailed] = useState(null);
+  const [minDrop, setMinDrop] = useState(() => {
+    const v = parseFloat(localStorage.getItem(MIN_DROP_KEY));
+    return v >= 0 ? v : 5;
+  });
+  const changeMinDrop = (v) => {
+    setMinDrop(v ?? 0);
+    localStorage.setItem(MIN_DROP_KEY, String(v ?? 0));
+  };
+
+  // loaded here, so dashboards without this widget don't read the trades
+  useEffect(() => {
+    let stale = false;
+    Promise.all([
+      listAll(client.models.TradeBook),
+      listAll(client.models.TradeDetail),
+      listAll(client.models.TradeLotAllocation),
+    ])
+      .then(([books, details, allocations]) => {
+        if (stale) return;
+        setSales(soldAtProfit(books, details, allocations));
+        setFailed(null);
+      })
+      .catch((e) => !stale && setFailed(e.message));
+    return () => {
+      stale = true;
+    };
+  }, [d]);
+
+  const ops = sales ? profitBuyBacks(d.buyBackOps || [], sales, minDrop) : [];
+  const total = (key) => ops.reduce((sum, r) => sum + r[key], 0);
+  const green = (v) => <span style={{ color: '#3f8600' }}>{v}</span>;
+  if (failed) return <Typography.Text type="danger">Couldn&apos;t load your trades: {failed}</Typography.Text>;
+  return (
+    <div>
+      <div
+        style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 8, fontSize: 13 }}
+      >
+        <span>
+          <span style={{ color: '#888' }}>Price down at least </span>
+          <InputNumber
+            size="small"
+            min={0}
+            max={99}
+            value={minDrop}
+            onChange={changeMinDrop}
+            style={{ width: 64 }}
+          />{' '}
+          %
+        </span>
+        <span>
+          <span style={{ color: '#888' }}>Capital to buy back {ops.length}: </span>
+          <strong style={{ color: '#1677ff' }}>{money(total('cost'))}</strong>
+        </span>
+        <span>
+          <span style={{ color: '#888' }}>Saving: </span>
+          <strong>{green(money(total('saving')))}</strong>
+        </span>
+      </div>
+      <Table
+        rowKey="companyId"
+        size="small"
+        loading={!sales}
+        dataSource={ops}
+        pagination={{ pageSize: 6, hideOnSinglePage: true }}
+        locale={{
+          emptyText: `Nothing sold at a profit is now ${minDrop}% or more below its sold price.`,
+        }}
+        columns={[
+          {
+            title: 'Company',
+            dataIndex: 'companyName',
+            render: (v, r) => (
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto', textAlign: 'left', whiteSpace: 'normal' }}
+                onClick={() => ctx?.openCompany?.(r.companyId, r.companyName)}
+              >
+                {v}
+              </Button>
+            ),
+          },
+          { title: 'Have', dataIndex: 'currentQty', align: 'right' },
+          { title: 'Target', dataIndex: 'benchmark', align: 'right' },
+          {
+            title: 'Buy back',
+            dataIndex: 'qty',
+            align: 'right',
+            render: (v) => <span style={{ color: '#cf1322' }}>{v.toLocaleString('en-IN')}</span>,
+          },
+          { title: 'Avg sold', dataIndex: 'avgSold', align: 'right', render: money },
+          { title: 'Last sold', dataIndex: 'lastSold', render: (v) => <span style={{ whiteSpace: 'nowrap' }}>{v}</span> },
+          { title: 'Price', dataIndex: 'price', align: 'right', render: money },
+          { title: 'Drop', dataIndex: 'dropPct', align: 'right', render: (v) => green(`${v.toFixed(2)}%`) },
+          { title: 'Cost', dataIndex: 'cost', align: 'right', render: money },
+          { title: 'Saving', dataIndex: 'saving', align: 'right', render: (v) => green(money(v)) },
+        ]}
       />
     </div>
   );
@@ -799,8 +878,13 @@ const WIDGETS = {
     size: { w: 8, h: 5 },
     render: (d, ctx) => <OverBenchmarkWidget data={d} reload={ctx?.reload} />,
   },
-  buyback: {
+  buybackProfit: {
     title: 'Buy-back opportunities (below benchmark)',
+    size: { w: 8, h: 5 },
+    render: (d, ctx) => <ProfitBuyBackWidget data={d} ctx={ctx} />,
+  },
+  buyback: {
+    title: 'Buy-back opportunities (Recovery)',
     size: { w: 8, h: 5 },
     render: (d, ctx) => <BuyBackWidget data={d} ctx={ctx} />,
   },
