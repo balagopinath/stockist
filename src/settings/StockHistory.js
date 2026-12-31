@@ -15,6 +15,7 @@ import {
   message,
 } from 'antd';
 
+import { companyPnl } from '../companyPnl';
 import { marketCapCr } from './shareholding';
 import CompanyDashboard from './CompanyDashboard';
 import './StockHistory.css';
@@ -153,6 +154,14 @@ function TradeAllocations({ detailId, lotById, swings = [] }) {
     />
   );
 }
+
+// Rows of the Profit & loss tab (keys of companyPnl().parts)
+const PNL_PARTS = [
+  ['delivery', 'Delivery shares sold at a profit'],
+  ['intraday', 'Intraday trades'],
+  ['buyback', 'Shares bought back after selling below cost'],
+  ['unrecovered', 'Shares sold below cost, not bought back'],
+];
 
 const OPENING = 'opening';
 
@@ -363,6 +372,7 @@ export default function StockHistory({ companyId, onChange }) {
 
   const opening = openingRow(specLots, openedLotIds);
   const lotById = Object.fromEntries(specLots.map((l) => [l.id, l]));
+  const pnl = companyPnl(timeline, intraday, swings, lotById);
   // swings grouped by the sell TradeDetail that opened them
   const swingsByDetail = {};
   swings.forEach((s) => {
@@ -473,10 +483,16 @@ export default function StockHistory({ companyId, onChange }) {
           />
         )}
         <Statistic title="Trades" value={timeline.length} />
+        <Statistic title="Profit earned" value={money(pnl.earned)} valueStyle={{ color: green }} />
         <Statistic
-          title="Realized P&L (all time)"
-          value={money(realized)}
-          valueStyle={{ color: realized >= 0 ? green : red }}
+          title="Loss"
+          value={money(pnl.lost)}
+          valueStyle={pnl.lost < 0 ? { color: red } : undefined}
+        />
+        <Statistic
+          title="Net P&L (before charges)"
+          value={money(pnl.net)}
+          valueStyle={{ color: pnl.net >= 0 ? green : red }}
         />
       </Space>
 
@@ -531,6 +547,50 @@ export default function StockHistory({ companyId, onChange }) {
                     { title: 'Realized P&L', dataIndex: 'pnl', align: 'right', render: pnlSpan },
                   ]}
                 />
+              </>
+            ),
+          },
+          {
+            key: 'pnl',
+            label: 'Profit & loss',
+            children: (
+              <>
+                <Table
+                  rowKey="key"
+                  size="small"
+                  loading={loading}
+                  pagination={false}
+                  dataSource={PNL_PARTS.map(([key, label]) => ({ key, label, ...pnl.parts[key] }))}
+                  columns={[
+                    { title: 'From', dataIndex: 'label' },
+                    { title: 'Earned', dataIndex: 'earned', align: 'right', render: (v) => (v ? pnlSpan(v) : '—') },
+                    { title: 'Lost', dataIndex: 'lost', align: 'right', render: (v) => (v ? pnlSpan(v) : '—') },
+                    { title: 'Net', key: 'net', align: 'right',
+                      render: (_, r) => (r.earned || r.lost ? pnlSpan(r.earned + r.lost) : '—') },
+                  ]}
+                  summary={() => (
+                    <Table.Summary.Row style={{ fontWeight: 600 }}>
+                      <Table.Summary.Cell index={0}>Total</Table.Summary.Cell>
+                      <Table.Summary.Cell index={1} align="right">{pnlSpan(pnl.earned)}</Table.Summary.Cell>
+                      <Table.Summary.Cell index={2} align="right">
+                        {pnl.lost < 0 ? pnlSpan(pnl.lost) : '—'}
+                      </Table.Summary.Cell>
+                      <Table.Summary.Cell index={3} align="right">{pnlSpan(pnl.net)}</Table.Summary.Cell>
+                    </Table.Summary.Row>
+                  )}
+                />
+                <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 8 }}>
+                  Before charges, and without gains or losses on shares you still hold. Buying back
+                  shares sold below cost moves their loss off this list; the shares return at their
+                  original cost.
+                </Typography.Paragraph>
+                {pnl.shortQty > 0 && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message={`${pnl.shortQty.toLocaleString('en-IN')} shares sold short are still open, so their profit or loss is not included.`}
+                  />
+                )}
               </>
             ),
           },
