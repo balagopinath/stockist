@@ -7,7 +7,7 @@ import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import StockHistory, { COMPANY_DIALOG_STYLES } from '../settings/StockHistory';
 import { marketCapCr } from '../settings/shareholding';
-import { profitBuyBacks, soldAtProfit } from '../soldAtProfit';
+import { profitBuyBacks, unboughtSales } from '../soldAtProfit';
 import { COMPANY_LAYOUT_NAME, parseWidgets } from '../settings/widgetLayout';
 import {
   Button,
@@ -227,7 +227,7 @@ function BuyBackWidget({ data: d, ctx }) {
   );
 }
 
-// Shares sold at a profit, not bought back, and now well below the sold price — for
+// Stocks sold at a profit, not bought back, and now well below the sold price — for
 // companies under their benchmark quantity.
 const MIN_DROP_KEY = 'stockist.buyback.minDrop';
 function ProfitBuyBackWidget({ data: d, ctx }) {
@@ -252,7 +252,7 @@ function ProfitBuyBackWidget({ data: d, ctx }) {
     ])
       .then(([books, details, allocations]) => {
         if (stale) return;
-        setSales(soldAtProfit(books, details, allocations));
+        setSales(unboughtSales(books, details, allocations));
         setFailed(null);
       })
       .catch((e) => !stale && setFailed(e.message));
