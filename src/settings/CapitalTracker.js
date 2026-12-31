@@ -12,6 +12,7 @@ import {
   InputNumber,
   Input,
   Tag,
+  Tooltip,
   Alert,
   message,
   Row,
@@ -25,6 +26,16 @@ const money = (v) =>
   v == null || Number.isNaN(v)
     ? '—'
     : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+
+// two decimals, and no "-0.00%"
+const percent = (v) => (v == null ? '—' : `${(Math.round(v * 100) / 100 || 0).toFixed(2)}%`);
+
+// green: reached the monthly rate · amber: a profit, but below it · red: a loss
+const returnColor = (v, target) => {
+  if (v == null) return undefined;
+  if (v < 0) return '#cf1322';
+  return v >= target ? '#389e0d' : '#d48806';
+};
 
 const thisMonth = () => {
   const d = new Date();
@@ -178,6 +189,8 @@ export default function CapitalTracker() {
         rate,
         tradePnl,
         overridden,
+        // what trading earned on the capital the month started with
+        returnPct: tradePnl != null && opening > 0 ? (tradePnl / opening) * 100 : null,
         deposit,
         withdrawal,
         closing,
@@ -194,6 +207,11 @@ export default function CapitalTracker() {
   const totalDeposited = rows.reduce((s, r) => s + (r.deposit || 0), 0);
   const totalInterest = rows.reduce((s, r) => s + (r.interest || 0), 0);
   const totalTradePnl = rows.reduce((s, r) => s + (r.tradePnl || 0), 0);
+  // average per month, weighted by each month's opening capital
+  const measured = rows.filter((r) => r.returnPct != null);
+  const avgReturn = measured.length
+    ? (measured.reduce((s, r) => s + r.tradePnl, 0) / measured.reduce((s, r) => s + r.opening, 0)) * 100
+    : null;
 
   async function saveConfig() {
     if (!(fCapital > 0)) return message.error('Enter a starting capital.');
@@ -292,6 +310,16 @@ export default function CapitalTracker() {
             {r.overridden && <Tag color="gold">manual</Tag>}
           </Space>
         ),
+    },
+    {
+      title: (
+        <Tooltip title={`Trading P&L ÷ Opening. Green: ${ratePct}% or more · amber: a profit below ${ratePct}% · red: a loss.`}>
+          <span style={{ borderBottom: '1px dotted', cursor: 'help' }}>Return %</span>
+        </Tooltip>
+      ),
+      dataIndex: 'returnPct',
+      align: 'right',
+      render: (v) => <span style={{ color: returnColor(v, ratePct) }}>{percent(v)}</span>,
     },
     {
       title: 'Deposited',
@@ -412,6 +440,13 @@ export default function CapitalTracker() {
                   valueStyle={{ color: totalTradePnl >= 0 ? '#389e0d' : '#cf1322' }}
                 />
               </Col>
+              <Col xs={12} md={8} lg={4}>
+                <Statistic
+                  title="Avg monthly return"
+                  value={percent(avgReturn)}
+                  valueStyle={{ color: returnColor(avgReturn, ratePct) }}
+                />
+              </Col>
             </Row>
           </Card>
 
@@ -430,7 +465,8 @@ export default function CapitalTracker() {
             withdrawals are read from the Funds page, except those marked as broker
             items. Trading P&L is pulled from your
             daily trades (net of charges) for reference — it doesn't change the capital
-            directly.
+            directly. Return % = Trading P&L ÷ Opening; it counts completed trades
+            only, not gains or losses on shares you still hold.
           </Typography.Text>
         </>
       )}
