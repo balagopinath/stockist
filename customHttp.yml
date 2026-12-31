@@ -1,0 +1,17 @@
+# Response headers for Amplify Hosting (read from the repo root at deploy time).
+#
+# www.gopsweb.com/stockist is served by a separate Amplify app that proxies to this
+# one and caches what it gets. Amplify's default lets that copy live for a year, and
+# deploying this app doesn't clear it, so visitors kept getting the old start page.
+customHeaders:
+  # Pages: always check for a newer version.
+  - pattern: '**'
+    headers:
+      - key: 'Cache-Control'
+        value: 'no-cache'
+  # Built files have a hash in their name, so a copy never goes stale: keep
+  # Amplify's default.
+  - pattern: '/stockist/static/**'
+    headers:
+      - key: 'Cache-Control'
+        value: 'public, max-age=0, s-maxage=31536000'
