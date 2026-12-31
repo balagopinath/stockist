@@ -18,7 +18,10 @@ import {
   Row,
   Col,
 } from 'antd';
+import { accountHistory, accountValue } from '../accountHistory';
 import { isBrokerItem } from '../fundEntry';
+import { loadMonthEndPrices, monthEnd } from './monthEndPrices';
+import PnlBreakupDialog from './PnlBreakupDialog';
 
 const client = generateClient();
 
@@ -42,6 +45,8 @@ const thisMonth = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 };
 
+const previousMonth = (mo) => dayjs(`${mo}-01`).subtract(1, 'month').format('YYYY-MM');
+
 const monthLabel = (mo) => (mo ? dayjs(`${mo}-01`).format('MMMM YYYY') : '—');
 
 // inclusive list of 'YYYY-MM' from start to end
@@ -62,11 +67,11 @@ function monthsBetween(start, end) {
   return res;
 }
 
-async function listAll(model) {
+async function listAll(model, filter) {
   let all = [];
   let nextToken = null;
   do {
-    const { data, nextToken: nt, errors } = await model.list({ limit: 1000, nextToken });
+    const { data, nextToken: nt, errors } = await model.list({ limit: 1000, nextToken, ...(filter ? { filter } : {}) });
     if (errors) throw new Error(errors.map((e) => e.message).join(', '));
     all = all.concat(data);
     nextToken = nt;
@@ -77,7 +82,11 @@ async function listAll(model) {
 export default function CapitalTracker() {
   const [config, setConfig] = useState(null);
   const [months, setMonths] = useState([]); // CapitalMonth rows
-  const [books, setBooks] = useState([]); // TradeBook rows
+  const [trades, setTrades] = useState(null); // { books, details, openAllocations, specLots }
+  const [currentPrice, setCurrentPrice] = useState({}); // companyId -> latest price
+  const [heldNow, setHeldNow] = useState({}); // companyId -> shares in holdings, to compare
+  const [pastPrices, setPastPrices] = useState(null); // 'companyId|month' -> month-end price
+  const [oldPriceMonths, setOldPriceMonths] = useState([]); // valued partly at older prices
   const [funds, setFunds] = useState([]); // FundEntry rows
   const [loading, setLoading] = useState(true);
   const [deployed, setDeployed] = useState(true);
@@ -91,6 +100,7 @@ export default function CapitalTracker() {
 
   // per-month edit dialog (trading P&L override + note only — cash comes from Funds)
   const [editRow, setEditRow] = useState(null);
+  const [breakupRow, setBreakupRow] = useState(null); // month whose P&L is explained
   const [eOverride, setEOverride] = useState(null);
   const [eNote, setENote] = useState('');
   const [savingRow, setSavingRow] = useState(false);
@@ -102,16 +112,27 @@ export default function CapitalTracker() {
         setDeployed(false);
         return;
       }
-      const [cfgs, ms, bks, fes] = await Promise.all([
+      const [cfgs, ms, books, fes, details, openAllocations, specLots, fifoLots, quotes] = await Promise.all([
         listAll(client.models.CapitalConfig),
         listAll(client.models.CapitalMonth),
         listAll(client.models.TradeBook),
         client.models.FundEntry ? listAll(client.models.FundEntry) : [],
+        listAll(client.models.TradeDetail),
+        listAll(client.models.TradeLotAllocation, { kind: { eq: 'OPEN' } }),
+        listAll(client.models.HoldingSpecificLot),
+        listAll(client.models.HoldingFIFO, { soldOut: { ne: true } }),
+        listAll(client.models.CurrentQuote),
       ]);
       const cfg = cfgs[0] || null;
       setConfig(cfg);
       setMonths(ms);
-      setBooks(bks);
+      setTrades({ books, details, openAllocations, specLots });
+      setCurrentPrice(Object.fromEntries(quotes.map((q) => [q.companyId, q.close ?? q.ltp])));
+      const held = {};
+      fifoLots.forEach((l) => {
+        held[l.companyId] = (held[l.companyId] || 0) + (l.balanceQty ?? l.quantity);
+      });
+      setHeldNow(held);
       setFunds(fes);
       if (cfg) {
         setFCapital(cfg.initialCapital);
@@ -129,16 +150,40 @@ export default function CapitalTracker() {
     load();
   }, []);
 
-  // net realized P&L per month from the tradebooks (realized − charges)
-  const autoPnlByMonth = useMemo(() => {
-    const m = {};
-    books.forEach((b) => {
-      const mo = (b.tradeDate || '').slice(0, 7);
-      if (!mo) return;
-      m[mo] = (m[mo] || 0) + (b.realizedPnl || 0) - (b.charges || 0);
+  // every trade replayed at the price really paid (see accountHistory)
+  const history = useMemo(
+    () => (trades ? accountHistory({ ...trades, funds }) : null),
+    [trades, funds]
+  );
+  const partsByMonth = history?.byMonth || {};
+
+  // holdings at the end of each finished month, from the one before the start
+  const pastHoldings = useMemo(() => {
+    if (!history || !config) return null;
+    const res = {};
+    monthsBetween(previousMonth(config.startMonth), previousMonth(thisMonth())).forEach((mo) => {
+      res[mo] = history.at(monthEnd(mo));
     });
-    return m;
-  }, [books]);
+    return res;
+  }, [history, config]);
+
+  useEffect(() => {
+    if (!pastHoldings) return undefined;
+    let stale = false;
+    const wanted = Object.entries(pastHoldings).flatMap(([month, h]) =>
+      Object.keys(h.qty).map((companyId) => ({ companyId, month }))
+    );
+    loadMonthEndPrices(client.models.DailyQuote, wanted)
+      .then(({ prices, oldMonths }) => {
+        if (stale) return;
+        setPastPrices(prices);
+        setOldPriceMonths(oldMonths);
+      })
+      .catch((e) => !stale && message.error(`Couldn't load month-end prices: ${e.message}`));
+    return () => {
+      stale = true;
+    };
+  }, [pastHoldings]);
 
   // deposits / withdrawals per month, straight from the Funds ledger.
   // (Withdrawals are stored negative in FundEntry.)
@@ -170,17 +215,27 @@ export default function CapitalTracker() {
       config.startMonth,
       end < config.startMonth ? config.startMonth : end
     );
+    // cash + shares at the end of a month; now, for the current one
+    const valueOf = (mo) => {
+      if (!history) return null;
+      if (mo >= end) return accountValue(history.at('9999'), (id) => currentPrice[id]);
+      if (!pastPrices || !pastHoldings?.[mo]) return null;
+      return accountValue(pastHoldings[mo], (id) => pastPrices[`${id}|${mo}`]);
+    };
     let opening = config.initialCapital || 0;
+    let started = valueOf(previousMonth(config.startMonth))?.total ?? null;
     return keys.map((mo) => {
       const rec = monthByKey[mo];
       const fm = fundsByMonth[mo] || { deposit: 0, withdrawal: 0 };
       const interest = opening * rate;
-      const autoPnl = autoPnlByMonth[mo];
+      const parts = history?.byMonth[mo];
+      const autoPnl = parts?.pnl;
       const tradePnl = rec && rec.profitOverride != null ? rec.profitOverride : autoPnl;
       const overridden = !!(rec && rec.profitOverride != null);
       const deposit = fm.deposit;
       const withdrawal = fm.withdrawal;
       const closing = opening * (1 + rate) + deposit - withdrawal;
+      const actual = valueOf(mo);
       const row = {
         key: mo,
         month: mo,
@@ -189,28 +244,40 @@ export default function CapitalTracker() {
         rate,
         tradePnl,
         overridden,
-        // what trading earned on the capital the month started with
-        returnPct: tradePnl != null && opening > 0 ? (tradePnl / opening) * 100 : null,
+        parts,
+        started, // actual value the month started with
+        // what trading earned on it
+        returnPct: tradePnl != null && started > 0 ? (tradePnl / started) * 100 : null,
+        actual,
+        toRecover: actual ? closing - actual.total : null,
         deposit,
         withdrawal,
         closing,
-        change: closing - opening, // = interest + deposit − withdrawal
         note: rec?.note || '',
       };
       opening = closing;
+      started = actual?.total ?? null;
       return row;
     });
-  }, [config, monthByKey, autoPnlByMonth, fundsByMonth]);
+  }, [config, monthByKey, fundsByMonth, history, pastHoldings, pastPrices, currentPrice]);
 
-  const current = rows.length ? rows[rows.length - 1].closing : config?.initialCapital || 0;
+  const latest = rows[rows.length - 1];
+  const goal = latest ? latest.closing : config?.initialCapital || 0;
+  const missingPrices = rows.reduce((s, r) => s + (r.actual?.missing || 0), 0);
+  // the trades should add up to today's holdings; if not, actual value is off
+  const heldByTrades = history ? history.at('9999').qty : {};
+  const mismatched = history
+    ? [...new Set([...Object.keys(heldByTrades), ...Object.keys(heldNow)])].filter(
+        (id) => Math.abs((heldByTrades[id] || 0) - (heldNow[id] || 0)) > 1e-6
+      ).length
+    : 0;
   const totalWithdrawn = rows.reduce((s, r) => s + (r.withdrawal || 0), 0);
   const totalDeposited = rows.reduce((s, r) => s + (r.deposit || 0), 0);
-  const totalInterest = rows.reduce((s, r) => s + (r.interest || 0), 0);
   const totalTradePnl = rows.reduce((s, r) => s + (r.tradePnl || 0), 0);
-  // average per month, weighted by each month's opening capital
+  // average per month, weighted by the actual value each month started with
   const measured = rows.filter((r) => r.returnPct != null);
   const avgReturn = measured.length
-    ? (measured.reduce((s, r) => s + r.tradePnl, 0) / measured.reduce((s, r) => s + r.opening, 0)) * 100
+    ? (measured.reduce((s, r) => s + r.tradePnl, 0) / measured.reduce((s, r) => s + r.started, 0)) * 100
     : null;
 
   async function saveConfig() {
@@ -286,7 +353,7 @@ export default function CapitalTracker() {
       render: (mo) => monthLabel(mo),
     },
     {
-      title: 'Opening',
+      title: 'Goal at start',
       dataIndex: 'opening',
       align: 'right',
       render: (v) => money(v),
@@ -306,14 +373,36 @@ export default function CapitalTracker() {
           '—'
         ) : (
           <Space size={4}>
-            <span style={{ color: v >= 0 ? '#389e0d' : '#cf1322' }}>{money(v)}</span>
+            <Tooltip
+              title={
+                r.parts && !r.overridden ? (
+                  <>
+                    {[
+                      ['Shares sold at a profit', r.parts.profit],
+                      ['Shares sold at a loss', r.parts.loss],
+                      ['Intraday', r.parts.intraday],
+                      ['Charges', r.parts.charges],
+                      ['Broker items', r.parts.broker],
+                    ]
+                      .filter(([, x]) => x)
+                      .map(([label, x]) => (
+                        <div key={label}>
+                          {label}: {money(x)}
+                        </div>
+                      ))}
+                  </>
+                ) : null
+              }
+            >
+              <span style={{ color: v >= 0 ? '#389e0d' : '#cf1322' }}>{money(v)}</span>
+            </Tooltip>
             {r.overridden && <Tag color="gold">manual</Tag>}
           </Space>
         ),
     },
     {
       title: (
-        <Tooltip title={`Trading P&L ÷ Opening. Green: ${ratePct}% or more · amber: a profit below ${ratePct}% · red: a loss.`}>
+        <Tooltip title={`Trading P&L ÷ the actual value the month started with. Green: ${ratePct}% or more · amber: a profit below ${ratePct}% · red: a loss.`}>
           <span style={{ borderBottom: '1px dotted', cursor: 'help' }}>Return %</span>
         </Tooltip>
       ),
@@ -334,32 +423,50 @@ export default function CapitalTracker() {
       render: (v) => (v ? <span style={{ color: '#cf1322' }}>−{money(v)}</span> : '—'),
     },
     {
-      title: 'Closing',
+      title: 'Goal',
       dataIndex: 'closing',
       align: 'right',
       render: (v) => <strong>{money(v)}</strong>,
     },
     {
-      title: 'Change',
-      dataIndex: 'change',
+      title: 'Actual value',
+      dataIndex: 'actual',
+      align: 'right',
+      render: (v) =>
+        v == null ? (
+          '—'
+        ) : (
+          <Tooltip title={`Cash ${money(v.cash)} + shares ${money(v.shares)}`}>
+            <strong style={{ color: '#0958d9' }}>{money(v.total)}</strong>
+          </Tooltip>
+        ),
+    },
+    {
+      title: 'Still to recover',
+      dataIndex: 'toRecover',
       align: 'right',
       render: (v) => {
-        const up = v >= 0;
-        return (
-          <span style={{ color: up ? '#389e0d' : '#cf1322' }}>
-            {up ? '▲' : '▼'} {money(Math.abs(v))}
-          </span>
+        if (v == null) return '—';
+        return v > 0 ? (
+          <span style={{ color: '#cf1322' }}>{money(v)}</span>
+        ) : (
+          <span style={{ color: '#389e0d' }}>Ahead by {money(-v)}</span>
         );
       },
     },
     {
       title: '',
       key: 'actions',
-      width: 80,
+      width: 140,
       render: (_, r) => (
-        <Button size="small" type="link" onClick={() => openEdit(r)}>
-          Edit
-        </Button>
+        <Space size={0}>
+          <Button size="small" type="link" disabled={!r.parts} onClick={() => setBreakupRow(r)}>
+            Break up
+          </Button>
+          <Button size="small" type="link" onClick={() => openEdit(r)}>
+            Edit
+          </Button>
+        </Space>
       ),
     },
   ];
@@ -383,9 +490,9 @@ export default function CapitalTracker() {
             Capital Tracker
           </Typography.Title>
           <Typography.Text type="secondary">
-            Your capital earns a fixed {ratePct || 2}% each month. Deposits and
-            withdrawals come from the Funds page — withdraw more than the interest
-            and capital shrinks; less (or deposit) and it grows.
+            Your goal is the starting capital growing by {ratePct || 2}% each month, plus
+            deposits and minus withdrawals from the Funds page. Actual value is your cash
+            plus the shares you hold.
           </Typography.Text>
         </div>
         <Button onClick={() => setSetupOpen(true)}>
@@ -410,7 +517,21 @@ export default function CapitalTracker() {
           <Card size="small">
             <Row gutter={[16, 16]}>
               <Col xs={12} md={8} lg={4}>
-                <Statistic title="Current capital" value={money(current)} />
+                <Statistic title="Goal" value={money(goal)} />
+              </Col>
+              <Col xs={12} md={8} lg={4}>
+                <Statistic
+                  title="Actual value"
+                  value={money(latest?.actual?.total)}
+                  valueStyle={{ color: '#0958d9' }}
+                />
+              </Col>
+              <Col xs={12} md={8} lg={4}>
+                <Statistic
+                  title={latest?.toRecover < 0 ? 'Ahead of goal' : 'Still to recover'}
+                  value={money(latest?.toRecover == null ? null : Math.abs(latest.toRecover))}
+                  valueStyle={{ color: latest?.toRecover < 0 ? '#389e0d' : '#cf1322' }}
+                />
               </Col>
               <Col xs={12} md={8} lg={4}>
                 <Statistic
@@ -424,13 +545,6 @@ export default function CapitalTracker() {
                   title="Withdrawn"
                   value={money(totalWithdrawn)}
                   valueStyle={{ color: '#cf1322' }}
-                />
-              </Col>
-              <Col xs={12} md={8} lg={4}>
-                <Statistic
-                  title="Interest credited"
-                  value={money(totalInterest)}
-                  valueStyle={{ color: '#389e0d' }}
                 />
               </Col>
               <Col xs={12} md={8} lg={4}>
@@ -450,6 +564,38 @@ export default function CapitalTracker() {
             </Row>
           </Card>
 
+          {history?.unsettledShorts.map((s) => (
+            <Alert
+              key={`${s.companyId}${s.date}`}
+              type="warning"
+              showIcon
+              message={`${s.qty.toLocaleString('en-IN')} shares sold on ${s.date} were not in your holdings. Enter the auction settlement in Funds as a broker item, or Trading P&L is too high.`}
+            />
+          ))}
+          {mismatched > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`Your trades don't add up to your FIFO holdings for ${mismatched} ${mismatched === 1 ? 'company' : 'companies'}, so Actual value and Trading P&L may be off.`}
+            />
+          )}
+          {oldPriceMonths.length > 0 && (
+            <Alert
+              type="info"
+              showIcon
+              message={`Some shares have no price near the end of ${oldPriceMonths
+                .map(monthLabel)
+                .join(', ')}, so an older price was used in Actual value. Importing the BSE and NSE prices for those days corrects it.`}
+            />
+          )}
+          {missingPrices > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message="Some shares have no price for a month end, so that month's Actual value is too low."
+            />
+          )}
+
           <Table
             rowKey="key"
             size="small"
@@ -461,14 +607,22 @@ export default function CapitalTracker() {
           />
 
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            Closing = Opening × (1 + {ratePct}%) + Deposited − Withdrawn. Deposits and
-            withdrawals are read from the Funds page, except those marked as broker
-            items. Trading P&L is pulled from your
-            daily trades (net of charges) for reference — it doesn't change the capital
-            directly. Return % = Trading P&L ÷ Opening; it counts completed trades
-            only, not gains or losses on shares you still hold.
+            Goal = Goal at start × (1 + {ratePct}%) + Deposited − Withdrawn. Trading P&L is
+            what completed trades made at the prices you really paid, oldest shares sold
+            first, after charges and broker items; selling below cost is a loss, and buying
+            back is not a profit. It doesn&apos;t change the goal. Shares you still hold count
+            only in Actual value, at month-end prices.
           </Typography.Text>
         </>
+      )}
+
+      {breakupRow && (
+        <PnlBreakupDialog
+          title={monthLabel(breakupRow.month)}
+          parts={breakupRow.parts}
+          override={breakupRow.overridden ? breakupRow.tradePnl : null}
+          onClose={() => setBreakupRow(null)}
+        />
       )}
 
       {/* Setup / settings */}
@@ -533,7 +687,7 @@ export default function CapitalTracker() {
         {editRow && (
           <Space direction="vertical" style={{ width: '100%' }} size="middle">
             <Typography.Text type="secondary">
-              Opening {money(editRow.opening)} · interest {money(editRow.interest)} ·
+              Goal at start {money(editRow.opening)} · interest {money(editRow.interest)} ·
               deposited {money(editRow.deposit)} · withdrawn {money(editRow.withdrawal)}.
               Deposits and withdrawals are managed on the Funds page.
             </Typography.Text>
@@ -545,8 +699,8 @@ export default function CapitalTracker() {
                 onChange={setEOverride}
                 addonBefore="₹"
                 placeholder={
-                  autoPnlByMonth[editRow.month] != null
-                    ? `Auto: ${money(autoPnlByMonth[editRow.month])}`
+                  partsByMonth[editRow.month] != null
+                    ? `Auto: ${money(partsByMonth[editRow.month].pnl)}`
                     : 'No trades recorded'
                 }
               />
